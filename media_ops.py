@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -601,16 +602,26 @@ def burn_and_compress_native(
     logo_position: str = "top-right",
     logo_opacity: float = 0.47,
     logo_scale: float = 0.115,
+    scale_height: int = 0,
     log_cb: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[ProgressCallback] = None,
 ) -> str:
     """Single-pass NVENC burn: responsive ASS subtitles burned + compressed to MP4.
     When logo_path exists, the logo is overlaid (scaled, opacity-adjusted) in the chosen
-    corner, subtitles burned on top. Missing logo = clean no-op."""
+    corner, subtitles burned on top. Optional scale_height downscales after burning."""
     if ass_path:
         verify_required_fonts(fonts_dir)
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    ass_filter = f"ass='{_escape_ffmpeg_path(os.path.abspath(ass_path))}':fontsdir='{_escape_ffmpeg_path(os.path.abspath(fonts_dir))}'"
+    ass_filter = (
+        f"ass='{_escape_ffmpeg_path(os.path.abspath(ass_path))}':fontsdir='{_escape_ffmpeg_path(os.path.abspath(fonts_dir))}'"
+        if ass_path
+        else ""
+    )
+    vf_parts: List[str] = []
+    if ass_filter:
+        vf_parts.append(ass_filter)
+    if scale_height and int(scale_height) > 0:
+        vf_parts.append(f"scale=-2:{int(scale_height)}")
 
     requested = codec
     if requested == "libx265" and log_cb:
@@ -691,10 +702,11 @@ def burn_and_compress_native(
         pos = (logo_position or "top-right").strip().lower()
         x_expr = str(x_margin) if "left" in pos else f"W-w-{x_margin}"
         y_expr = str(y_margin) if "top" in pos else f"H-h-{y_margin}"
+        scale_tail = f",scale=-2:{int(scale_height)}" if (scale_height and int(scale_height) > 0) else ""
         fc = (
             f"[1:v]format=rgba,scale={logo_w}:-1,colorchannelmixer=aa={op:.2f}[logo];"
-            f"[0:v][logo]overlay={x_expr}:{y_expr}[vt];"
-            f"[vt]{ass_filter}[vout]"
+            f"[0:v][logo]overlay={x_expr}:{y_expr}"
+            + (f"[vt];[vt]{ass_filter}{scale_tail}[vout]" if ass_filter else f"{scale_tail}[vout]")
         )
         if log_cb:
             log_cb(
@@ -725,7 +737,7 @@ def burn_and_compress_native(
         else:
             cmd = [
                 "ffmpeg", "-y", "-i", video_path,
-                *(["-vf", ass_filter] if ass_path else []), *v_args,
+                *(["-vf", ",".join(vf_parts)] if vf_parts else []), *v_args,
                 *a_args,
                 "-movflags", "+faststart",
                 "-progress", "pipe:1",
@@ -878,6 +890,59 @@ def burn_then_optional_compress(
         # Never promote a failed/partial compression to the final output.
         if compressed.exists():
             compressed.unlink()
+        raise
+
+
+def transcode_burned_variant(
+    burned_video_path: str,
+    output_path: str,
+    target_height: int,
+    codec: str = "hevc_nvenc",
+    cq: int = 25,
+    preset: str = "p6",
+    x265_preset: str = "slow",
+    audio_bitrate: str = "copy",
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[ProgressCallback] = None,
+) -> str:
+    """Create a lower-resolution copy (e.g. 720p or 480p) directly from the burned 1080p MP4."""
+    src = Path(burned_video_path)
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _, src_h, _, src_dur = probe_video_info(str(src))
+    if src_h and int(target_height) >= int(src_h) - 20:
+        raise ValueError(f"المصدر ({src_h}p) مش أعلى من الجودة المطلوبة ({target_height}p).")
+
+    tmp_out = out.with_name(f"{out.stem}.transcoding.{time.time_ns()}.mp4")
+    if log_cb:
+        log_cb(f"🎞️ إنشاء نسخة {target_height}p من الملف المحروق ({src.name})...")
+    try:
+        burn_and_compress_native(
+            video_path=str(src),
+            ass_path="",
+            output_path=str(tmp_out),
+            fonts_dir="",
+            codec=codec,
+            cq=int(cq),
+            preset=preset,
+            x265_preset=x265_preset,
+            audio_bitrate=audio_bitrate,
+            logo_path="",
+            scale_height=int(target_height),
+            log_cb=log_cb,
+            progress_cb=progress_cb,
+        )
+        _, new_h, _, new_dur = probe_video_info(str(tmp_out))
+        if new_h <= 0 or (src_dur > 5 and new_dur < src_dur * 0.85):
+            raise RuntimeError(f"فشل التحقق من ملف {target_height}p الناتج (المدة {new_dur:.1f}s من {src_dur:.1f}s).")
+        os.replace(tmp_out, out)
+        return str(out)
+    except BaseException:
+        if tmp_out.exists():
+            try:
+                tmp_out.unlink()
+            except OSError:
+                pass
         raise
 
 
@@ -1242,6 +1307,98 @@ def qc_burned_episode(
     )
     return report
 
+
+
+def make_season_quality_zips(
+    series_dot: str,
+    search_dirs: List[str],
+    out_dir: str,
+    qualities: Tuple[str, ...] = ("1080p", "720p", "480p"),
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str, str], None]] = None,
+) -> Dict[str, str]:
+    """Pack finished season episodes into up to 3 separate .zip files (1080p, 720p, 480p)."""
+    q_buckets: Dict[str, Dict[str, Path]] = {q: {} for q in qualities}
+    skip_tags = ("_preview", ".burned.", ".burning.", ".compressing.", ".transcoding.")
+
+    for d_str in search_dirs:
+        d = Path(d_str)
+        if not d.is_dir():
+            continue
+        for p in d.rglob("*.mp4"):
+            if not p.is_file() or p.stat().st_size <= 1024 * 1024:
+                continue
+            if any(t in p.name for t in skip_tags):
+                continue
+            nl = p.name.lower()
+            matched_q = ""
+            if ".480p." in nl or "_480p" in nl:
+                matched_q = "480p"
+            elif ".720p." in nl or "_720p" in nl:
+                matched_q = "720p"
+            elif ".1080p." in nl or "_1080p" in nl:
+                matched_q = "1080p"
+            else:
+                try:
+                    _, vh, _, _ = probe_video_info(str(p))
+                    matched_q = quality_token(vh)
+                except Exception:
+                    matched_q = ""
+            if matched_q in q_buckets:
+                prev = q_buckets[matched_q].get(p.name)
+                if prev is None or p.stat().st_size >= prev.stat().st_size:
+                    q_buckets[matched_q][p.name] = p
+
+    non_empty = {
+        q: sorted(files.values(), key=episode_sort_key)
+        for q, files in q_buckets.items()
+        if files
+    }
+    if not non_empty:
+        raise FileNotFoundError("لا توجد حلقات MP4 (1080p/720p/480p) جاهزة لضغطها في ملفات ZIP.")
+
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    safe_core = dotted_core(series_dot or "Anime") or "Anime"
+
+    total_files = sum(len(v) for v in non_empty.values())
+    done_files = 0
+    results: Dict[str, str] = {}
+
+    for q in qualities:
+        eps = non_empty.get(q)
+        if not eps:
+            continue
+        zip_name = f"{safe_core}.Complete.{q}.{BRAND_TAG}.zip"
+        final_zip = out_root / zip_name
+        tmp_zip = out_root / f".{zip_name}.{time.time_ns()}.tmp"
+        size_gb = sum(f.stat().st_size for f in eps) / (1024 ** 3)
+        if log_cb:
+            log_cb(f"📦 إنشاء ZIP جودة {q}: {len(eps)} حلقة ({size_gb:.2f} GB) → {zip_name}")
+        try:
+            with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+                for idx, mp4 in enumerate(eps, 1):
+                    zf.write(mp4, arcname=mp4.name)
+                    done_files += 1
+                    pct = min(99.5, (done_files / max(1, total_files)) * 100.0)
+                    if progress_cb:
+                        progress_cb(pct, f"ضغط {q} ({idx}/{len(eps)})", mp4.name)
+            os.replace(tmp_zip, final_zip)
+            results[q] = str(final_zip)
+            if log_cb:
+                final_mb = final_zip.stat().st_size / (1024 * 1024)
+                log_cb(f"✅ اكتمل {zip_name} ({final_mb:.0f} MB)")
+        except BaseException:
+            if tmp_zip.exists():
+                try:
+                    tmp_zip.unlink()
+                except OSError:
+                    pass
+            raise
+
+    if progress_cb:
+        progress_cb(100.0, f"تم إنشاء {len(results)} ملف ZIP للموسم ✓", safe_core)
+    return results
 
 
 # ═══ أرشفة الحلقات (RAR/7z) ═══

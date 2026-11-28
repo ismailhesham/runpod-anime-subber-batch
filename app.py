@@ -11,6 +11,8 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -32,6 +34,8 @@ from media_ops import (
     extract_episode_number,
     make_browser_preview,
     make_rar_archive,
+    make_season_quality_zips,
+    transcode_burned_variant,
     extract_card_frame,
     probe_video_info,
     branded_stem,
@@ -41,10 +45,12 @@ from media_ops import (
     quality_token,
     torrent_episode_name,
     BRAND_TAG,
-    rclone_remote_configured,
-    drive_download_file,
-    upload_to_doodstream,
-    upload_to_rclone,
+)
+from cloud_uploaders import (
+    upload_to_xfs_host,
+    upload_to_pixeldrain,
+    upload_to_gofile,
+    upload_to_upfiles,
 )
 from subtitles_ai import (
     _glossary_dir,
@@ -70,17 +76,33 @@ except Exception:
 BASE_DIR = Path(__file__).resolve().parent
 FONTS_DIR = BASE_DIR / "fonts"
 LOGO_FILE = BASE_DIR / "assets" / "logo.png"
-BATCH_SIZE = 10
+BATCH_SIZE = 24
 STORAGE_ROOT = Path(os.environ.get("RUNPOD_OUTPUT_ROOT", "/workspace/outputs"))
 RAW_CACHE_ROOT = Path(os.environ.get("RUNPOD_RAW_CACHE", "/workspace/raw_episodes"))
 LEGACY_TEMP_ROOT = Path(os.environ.get("RUNPOD_TEMP_ROOT", "/workspace/tmp_downloads"))
 SETTINGS_FILE = Path(os.environ.get("RUNPOD_SETTINGS_FILE", "/workspace/subber_settings.json"))
 
-# المفاتيح (DeepSeek / DoodStream / Drive) مش بتتخزن في الريبو خالص.
+# المفاتيح مش بتتخزن في الريبو خالص.
 # بتتقري بالترتيب: متغيرات البيئة ← /workspace/subber_secrets.json ← subber_secrets.json جنب الكود (متجاهَل في git).
 _SECRETS_FILE = Path(os.environ.get("RUNPOD_SECRETS_FILE", "/workspace/subber_secrets.json"))
 _LOCAL_SECRETS_FILE = BASE_DIR / "subber_secrets.json"
-_SECRET_NAMES = ("DEEPSEEK_API_KEY", "DOODSTREAM_API_KEY", "GDRIVE_TOKEN", "RCLONE_CONF")
+_SECRET_NAMES = (
+    "DEEPSEEK_API_KEY",
+    "DOODSTREAM_API_KEY",
+    "MP4UPLOAD_API_KEY",
+    "UQLOAD_API_KEY",
+    "STREAMWISH_API_KEY",
+    "FILEMOON_API_KEY",
+    "PIXELDRAIN_API_KEY",
+    "GOFILE_API_TOKEN",
+    "UPFILES_API_KEY",
+    "UPLOADY_API_KEY",
+    "USERSDRIVE_API_KEY",
+    "UP4EVER_API_KEY",
+    "CF_VAULT_URL",
+    "CF_VAULT_USER",
+    "CF_VAULT_PASS",
+)
 
 
 def _load_secrets_file(path: Path) -> None:
@@ -98,7 +120,7 @@ for _sf in (_SECRETS_FILE, _LOCAL_SECRETS_FILE):
 
 
 def _persist_secrets(values: Dict[str, str]) -> None:
-    """Save keys to /workspace/subber_secrets.json (chmod 600, outside git) and back them up to Drive."""
+    """Save keys to /workspace/subber_secrets.json (chmod 600, outside git)."""
     try:
         cur: Dict[str, str] = {}
         if _SECRETS_FILE.is_file():
@@ -111,176 +133,17 @@ def _persist_secrets(values: Dict[str, str]) -> None:
             if v:
                 cur[k] = v
                 os.environ[k] = v
-        if os.environ.get("GDRIVE_TOKEN", "").strip():
-            cur["GDRIVE_TOKEN"] = os.environ["GDRIVE_TOKEN"].strip()
         _SECRETS_FILE.parent.mkdir(parents=True, exist_ok=True)
         _SECRETS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
         try:
             os.chmod(_SECRETS_FILE, 0o600)
         except Exception:
             pass
-        _drive_backup_secrets()
-    except Exception:
-        pass
-
-
-def _drive_secrets_target() -> str:
-    _st = load_settings()
-    _remote = str(_st.get("gdrive_remote", "gdrive")).strip() or "gdrive"
-    _folder = str(_st.get("gdrive_folder", "Runpod_Anime")).strip() or "Runpod_Anime"
-    return f"{_remote}:{_folder}/_state/subber_secrets.json", _remote
-
-
-def _drive_backup_secrets() -> None:
-    """Best effort: keep a private copy of the keys in the user's own Drive so a fresh pod can restore them."""
-    try:
-        if shutil.which("rclone") is None or not _SECRETS_FILE.is_file():
-            return
-        target, remote = _drive_secrets_target()
-        if not rclone_remote_configured(remote):
-            return
-        # نسخة الدرايف من غير توكن الدرايف نفسه / كونفج rclone (مفيدين بس محلياً)
-        import tempfile
-        _cur = json.loads(_SECRETS_FILE.read_text(encoding="utf-8"))
-        _cur.pop("RCLONE_CONF", None)
-        _cur.pop("GDRIVE_TOKEN", None)
-        _fd, _tmp = tempfile.mkstemp(suffix=".json")
-        try:
-            with os.fdopen(_fd, "w", encoding="utf-8") as _f:
-                json.dump(_cur, _f)
-            os.chmod(_tmp, 0o600)
-            subprocess.run(["rclone", "copyto", _tmp, target], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=60)
-        finally:
-            try:
-                os.unlink(_tmp)
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-
-def _drive_restore_secrets() -> None:
-    """Fresh pod: if no keys are present locally, pull them back from Drive (needs rclone gdrive linked)."""
-    try:
-        if _SECRETS_FILE.is_file() or shutil.which("rclone") is None:
-            return
-        target, remote = _drive_secrets_target()
-        if not rclone_remote_configured(remote):
-            return
-        _SECRETS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["rclone", "copyto", target, str(_SECRETS_FILE)], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=60)
-        if _SECRETS_FILE.is_file():
-            try:
-                os.chmod(_SECRETS_FILE, 0o600)
-            except Exception:
-                pass
-            _load_secrets_file(_SECRETS_FILE)
     except Exception:
         pass
 
 
 ensure_style_profile()
-
-
-def _seed_rclone_from_secrets() -> None:
-    """Fresh pod: rebuild ~/.config/rclone/rclone.conf for the gdrive remote from the
-    saved Drive token (GDRIVE_TOKEN env or secrets file), so backups work without notebook cell 2.
-    rclone refreshes the access token by itself via the refresh_token."""
-    try:
-        if shutil.which("rclone") is None:
-            return
-        conf = Path.home() / ".config" / "rclone" / "rclone.conf"
-        _rc = os.environ.get("RCLONE_CONF", "").strip()
-        if _rc and not conf.is_file():
-            conf.parent.mkdir(parents=True, exist_ok=True)
-            conf.write_text(_rc + "\n", encoding="utf-8")
-        tok = os.environ.get("GDRIVE_TOKEN", "").strip()
-        if tok and not conf.is_file():
-            conf.parent.mkdir(parents=True, exist_ok=True)
-            conf.write_text(
-                f"[gdrive]\ntype = drive\nscope = drive\ntoken = {tok}\n",
-                encoding="utf-8",
-            )
-    except Exception:
-        pass
-
-
-
-def apply_rclone_config(conf_text: str, api_key_val: str = "") -> str:
-    """Paste-in rclone config: writes ~/.config/rclone/rclone.conf, keeps a copy in the secrets file, checks the remote."""
-    try:
-        if api_key_val and api_key_val.strip():
-            _persist_secrets({"DEEPSEEK_API_KEY": api_key_val})
-        txt = (conf_text or "").strip()
-        if not txt:
-            return "✅ اتحفظ مفتاح الترجمة." if (api_key_val or "").strip() else "الصق نص الكونفج الأول."
-        if not re.search(r"^\s*\[[^\]]+\]", txt, re.M):
-            return "❌ النص ده مش شكل كونفج rclone (لازم يبدأ بسطر زي [gdrive]). الصق الكتلة كلها."
-        if shutil.which("rclone") is None:
-            return "❌ rclone مش منزل على البود."
-        conf = Path.home() / ".config" / "rclone" / "rclone.conf"
-        conf.parent.mkdir(parents=True, exist_ok=True)
-        conf.write_text(txt + "\n", encoding="utf-8")
-        try:
-            os.chmod(conf, 0o600)
-        except Exception:
-            pass
-        _persist_secrets({"RCLONE_CONF": txt})
-        res = subprocess.run(["rclone", "listremotes"], capture_output=True, text=True, timeout=20)
-        names = [n.rstrip(":") for n in res.stdout.split() if n.strip()]
-        if not names:
-            return "❌ rclone مش شايف أي remote في النص ده."
-        want = str(load_settings().get("gdrive_remote", "gdrive")).strip() or "gdrive"
-        if want not in names:
-            return f"⚠️ اتحفظ، بس مفيش remote اسمه `{want}`. الموجود: {', '.join(names)}. غيّر خانة Drive Remote لواحد منهم."
-        t = subprocess.run(["rclone", "lsd", f"{want}:", "--max-depth", "1"], capture_output=True, text=True, timeout=45)
-        if t.returncode != 0:
-            return "❌ اتحفظ بس الدخول على Drive فشل: " + (t.stderr.strip().splitlines() or ["؟"])[-1][:200]
-        _drive_backup_secrets()
-        return f"✅ Drive اتربط (`{want}`)."
-    except Exception as exc:
-        return f"❌ {exc}"
-
-_seed_rclone_from_secrets()
-
-
-def _drive_restore_glossaries() -> None:
-    """Fresh pod: pull back saved per-series glossaries from Drive (best effort)."""
-    try:
-        _st = load_settings()
-        _drv_remote = str(_st.get("gdrive_remote", "gdrive")).strip() or "gdrive"
-        if not rclone_remote_configured(_drv_remote):
-            return
-        _drv_folder = str(_st.get("gdrive_folder", "Runpod_Anime")).strip() or "Runpod_Anime"
-        gdir = _glossary_dir()
-        gdir.mkdir(parents=True, exist_ok=True)
-        subprocess_res = os.system(
-            f"rclone copy {_drv_remote}:{_drv_folder}/_state/glossaries "
-            + str(gdir) + " --ignore-existing >/dev/null 2>&1"
-        )
-        _ = subprocess_res
-    except Exception:
-        pass
-
-
-def _drive_backup_glossary(series_name: str) -> bool:
-    """Persist the per-series glossary to Drive so character names survive a pod wipe.
-    Best effort: never raises, never blocks the run."""
-    try:
-        _st = load_settings()
-        drv_remote = str(_st.get("gdrive_remote", "gdrive")).strip() or "gdrive"
-        if not rclone_remote_configured(drv_remote):
-            return False
-        drv_folder = str(_st.get("gdrive_folder", "Runpod_Anime")).strip() or "Runpod_Anime"
-        gfile = _glossary_dir() / f"{_glossary_slug(series_name)}.json"
-        if not gfile.is_file():
-            return False
-        upload_to_rclone(str(gfile), drv_remote, f"{drv_folder}/_state/glossaries", generate_link=False)
-        return True
-    except Exception:
-        return False
 
 
 SERIES_NEW_OPT = "➕ أنمي جديد — اكتب الاسم بنفسك"
@@ -482,6 +345,8 @@ def render_multi_hud(
 
 
 def load_settings() -> Dict:
+    for _sf_path in (_SECRETS_FILE, _LOCAL_SECRETS_FILE):
+        _load_secrets_file(_sf_path)
     defaults = {
         "provider": "DeepSeek API (موصى به)",
         "llm_model": "deepseek-flash",
@@ -491,8 +356,21 @@ def load_settings() -> Dict:
         "wrap_mode": "sequential",
         "soften_exclaim": True,
         "dood_api_key": os.environ.get("DOODSTREAM_API_KEY", ""),
-        "gdrive_remote": "gdrive",
-        "gdrive_folder": "Runpod_Anime",
+        "dood_mirror": os.environ.get("DOOD_MIRROR", "https://playmogo.com"),
+        "mp4upload_api_key": os.environ.get("MP4UPLOAD_API_KEY", ""),
+        "uqload_api_key": os.environ.get("UQLOAD_API_KEY", ""),
+        "uqload_domain": os.environ.get("UQLOAD_DOMAIN", "https://uqload.cx"),
+        "streamwish_api_key": os.environ.get("STREAMWISH_API_KEY", ""),
+        "filemoon_api_key": os.environ.get("FILEMOON_API_KEY", ""),
+        "pixeldrain_api_key": os.environ.get("PIXELDRAIN_API_KEY", ""),
+        "gofile_api_token": os.environ.get("GOFILE_API_TOKEN", ""),
+        "upfiles_api_key": os.environ.get("UPFILES_API_KEY", ""),
+        "cf_vault_url": os.environ.get("CF_VAULT_URL", "https://animerza.marway831.workers.dev"),
+        "cf_vault_user": os.environ.get("CF_VAULT_USER", ""),
+        "cf_vault_pass": os.environ.get("CF_VAULT_PASS", ""),
+        "batch_size": BATCH_SIZE,
+        "extra_720p": True,
+        "extra_480p": True,
         "codec": "hevc_nvenc",
         "preset": "p7",
         "x265_preset": "slow",
@@ -519,51 +397,265 @@ def load_settings() -> Dict:
     return defaults
 
 
-_drive_restore_secrets()
-_drive_restore_glossaries()
-
-
-def save_settings(
-    provider, llm_model, api_key, base_url, style_preset, wrap_mode, soften_exclaim, dood_api_key,
-    gdrive_remote, gdrive_folder,
-    codec, preset, x265_preset, cq, audio_bitrate,
-    concurrency, queue_layout,
-    credit_translator, credit_typesetter, credit_encoder,
-    logo_position, logo_opacity, logo_scale,
+def save_upload_keys(
+    dood_key_v: str, dood_mirror_v: str,
+    mp4_key_v: str, uq_key_v: str, uq_dom_v: str,
+    sw_key_v: str, fm_key_v: str, px_key_v: str, gf_tok_v: str,
+    deepseek_key_v: str = "",
+    upfiles_key_v: str = "",
 ) -> str:
-    data = {
-        "provider": provider,
-        "llm_model": llm_model,
-        "api_key": None,  # المفاتيح مبتتكتبش في ملف الإعدادات، بتتحفظ في ملف الأسرار بس
-        "base_url": base_url,
-        "style_preset": style_preset,
-        "wrap_mode": wrap_mode,
-        "soften_exclaim": bool(soften_exclaim),
-        "dood_api_key": None,
-        "gdrive_remote": gdrive_remote,
-        "gdrive_folder": gdrive_folder,
-        "codec": codec,
-        "preset": preset,
-        "x265_preset": x265_preset,
-        "cq": int(cq),
-        "audio_bitrate": audio_bitrate,
-        "concurrency": max(1, min(10, int(concurrency))),
-        "queue_layout": "rows" if str(queue_layout) == "rows" else "grid",
-        "credit_translator": credit_translator,
-        "credit_typesetter": credit_typesetter,
-        "credit_encoder": credit_encoder,
-        "logo_position": logo_position,
-        "logo_opacity": float(logo_opacity),
-        "logo_scale": float(logo_scale),
-    }
+    cur: Dict[str, Any] = {}
+    if SETTINGS_FILE.is_file():
+        try:
+            cur = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            cur = {}
+    cur["dood_mirror"] = (dood_mirror_v or "").strip() or "https://playmogo.com"
+    cur["uqload_domain"] = (uq_dom_v or "").strip() or "https://uqload.cx"
     SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    secrets_payload = {
+        "DOODSTREAM_API_KEY": dood_key_v,
+        "MP4UPLOAD_API_KEY": mp4_key_v,
+        "UQLOAD_API_KEY": uq_key_v,
+        "STREAMWISH_API_KEY": sw_key_v,
+        "FILEMOON_API_KEY": fm_key_v,
+        "PIXELDRAIN_API_KEY": px_key_v,
+        "GOFILE_API_TOKEN": gf_tok_v,
+        "UPFILES_API_KEY": upfiles_key_v,
+    }
+    if (deepseek_key_v or "").strip():
+        secrets_payload["DEEPSEEK_API_KEY"] = deepseek_key_v
+    _persist_secrets(secrets_payload)
+    return "✅ تم حفظ جميع المفاتيح والدومينات محلياً في /workspace/subber_secrets.json."
+
+
+def _cf_vault_call(vault_url: str, vault_user: str, vault_pass: str, action: str, keys: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    url = (vault_url or "").strip()
+    if not url:
+        raise ValueError("اكتب رابط Cloudflare Worker الأول.")
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    user_s = (vault_user or "").strip()
+    pass_s = str(vault_pass or "")
+    if not user_s or not pass_s:
+        raise ValueError("اكتب اسم المستخدم وكلمة السر بتوع Cloudflare Worker.")
+    payload: Dict[str, Any] = {"action": action, "username": user_s, "password": pass_s}
+    if keys is not None:
+        payload["keys"] = keys
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "AnimeSubber/1.0"},
+    )
     try:
-        os.chmod(SETTINGS_FILE, 0o600)
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        try:
+            err_json = json.loads(err_body)
+            raise RuntimeError(err_json.get("error") or f"HTTP {exc.code}")
+        except Exception:
+            raise RuntimeError(f"Cloudflare HTTP {exc.code}: {err_body[:160]}")
+    if not data.get("ok"):
+        raise RuntimeError(data.get("error") or "Cloudflare Vault error")
+    return data
+
+
+def _recall_tuple(msg: str):
+    c = load_settings()
+    return (
+        c.get("dood_api_key", ""),
+        c.get("dood_mirror", "https://playmogo.com"),
+        c.get("mp4upload_api_key", ""),
+        c.get("uqload_api_key", ""),
+        c.get("uqload_domain", "https://uqload.cx"),
+        c.get("streamwish_api_key", ""),
+        c.get("filemoon_api_key", ""),
+        c.get("pixeldrain_api_key", ""),
+        c.get("gofile_api_token", ""),
+        c.get("api_key", ""),
+        c.get("upfiles_api_key", ""),
+        c.get("cf_vault_url", "https://animerza.marway831.workers.dev"),
+        c.get("cf_vault_user", ""),
+        c.get("cf_vault_pass", ""),
+        msg,
+    )
+
+
+def recall_all_keys():
+    """Auto-load saved keys from /workspace/subber_secrets.json, RunPod Env Vars, or Cloudflare Worker."""
+    c = load_settings()
+    has_api = any(str(c.get(k, "")).strip() for k in (
+        "dood_api_key", "mp4upload_api_key", "uqload_api_key",
+        "streamwish_api_key", "filemoon_api_key", "api_key",
+    ))
+    if not has_api and c.get("cf_vault_url") and c.get("cf_vault_user") and c.get("cf_vault_pass"):
+        try:
+            return cf_vault_pull(c["cf_vault_url"], c["cf_vault_user"], c["cf_vault_pass"])
+        except Exception:
+            pass
+    c = load_settings()
+    found_n = sum(1 for k in (
+        c.get("dood_api_key", ""), c.get("mp4upload_api_key", ""), c.get("uqload_api_key", ""),
+        c.get("streamwish_api_key", ""), c.get("filemoon_api_key", ""), c.get("pixeldrain_api_key", ""),
+        c.get("gofile_api_token", ""), c.get("api_key", ""),
+    ) if str(k or "").strip())
+    msg = f"✅ تم استدعاء {found_n} مفاتيح تلقائياً من الذاكرة الدائمة / متغيرات البيئة." if found_n else "ℹ️ مفيش مفاتيح محفوظة لسه — اكتب رابط Cloudflare Worker + اليوزر والباسورد ودوس استدعاء، أو اكتب مفاتيحك واحفظها."
+    return _recall_tuple(msg)
+
+
+def cf_vault_pull(vault_url: str, vault_user: str, vault_pass: str):
+    try:
+        res = _cf_vault_call(vault_url, vault_user, vault_pass, "get")
+        keys = res.get("keys") or {}
+        if not isinstance(keys, dict) or not keys:
+            _persist_secrets({"CF_VAULT_URL": vault_url, "CF_VAULT_USER": vault_user, "CF_VAULT_PASS": vault_pass})
+            return _recall_tuple("⚠️ اتصلت بـ Cloudflare بنجاح، لكن الخزنة لسه فاضية — اكتب مفاتيحك واضغط «حفظ ورفع على Cloudflare» أول مرة.")
+        clean = {str(k).strip(): str(v).strip() for k, v in keys.items() if isinstance(v, str) and v.strip()}
+        clean["CF_VAULT_URL"] = (vault_url or "").strip()
+        clean["CF_VAULT_USER"] = (vault_user or "").strip()
+        clean["CF_VAULT_PASS"] = str(vault_pass or "")
+        _persist_secrets(clean)
+        cur_s = load_settings()
+        save_upload_keys(
+            clean.get("DOODSTREAM_API_KEY", cur_s.get("dood_api_key", "")),
+            clean.get("DOOD_MIRROR", cur_s.get("dood_mirror", "https://playmogo.com")),
+            clean.get("MP4UPLOAD_API_KEY", cur_s.get("mp4upload_api_key", "")),
+            clean.get("UQLOAD_API_KEY", cur_s.get("uqload_api_key", "")),
+            clean.get("UQLOAD_DOMAIN", cur_s.get("uqload_domain", "https://uqload.cx")),
+            clean.get("STREAMWISH_API_KEY", cur_s.get("streamwish_api_key", "")),
+            clean.get("FILEMOON_API_KEY", cur_s.get("filemoon_api_key", "")),
+            clean.get("PIXELDRAIN_API_KEY", cur_s.get("pixeldrain_api_key", "")),
+            clean.get("GOFILE_API_TOKEN", cur_s.get("gofile_api_token", "")),
+            clean.get("DEEPSEEK_API_KEY", cur_s.get("api_key", "")),
+            clean.get("UPFILES_API_KEY", cur_s.get("upfiles_api_key", "")),
+        )
+        return _recall_tuple(f"☁️✅ تم استدعاء {len(keys)} مفتاح من Cloudflare Worker بنجاح وحفظها على البود!")
+    except Exception as exc:
+        return _recall_tuple(f"❌ فشل الاستدعاء من Cloudflare: {exc}")
+
+
+def cf_vault_push(
+    vault_url: str, vault_user: str, vault_pass: str,
+    dood_k: str, dood_m: str, mp4_k: str, uq_k: str, uq_d: str,
+    sw_k: str, fm_k: str, px_k: str, gf_t: str, ds_k: str, uf_k: str = "",
+) -> str:
+    try:
+        save_upload_keys(dood_k, dood_m, mp4_k, uq_k, uq_d, sw_k, fm_k, px_k, gf_t, ds_k, uf_k)
+        _persist_secrets({"CF_VAULT_URL": vault_url, "CF_VAULT_USER": vault_user, "CF_VAULT_PASS": vault_pass})
+        c = load_settings()
+        payload_keys = {
+            "DEEPSEEK_API_KEY": c.get("api_key", ""),
+            "DOODSTREAM_API_KEY": c.get("dood_api_key", ""),
+            "DOOD_MIRROR": c.get("dood_mirror", "https://playmogo.com"),
+            "MP4UPLOAD_API_KEY": c.get("mp4upload_api_key", ""),
+            "UQLOAD_API_KEY": c.get("uqload_api_key", ""),
+            "UQLOAD_DOMAIN": c.get("uqload_domain", "https://uqload.cx"),
+            "STREAMWISH_API_KEY": c.get("streamwish_api_key", ""),
+            "FILEMOON_API_KEY": c.get("filemoon_api_key", ""),
+            "PIXELDRAIN_API_KEY": c.get("pixeldrain_api_key", ""),
+            "GOFILE_API_TOKEN": c.get("gofile_api_token", ""),
+            "UPFILES_API_KEY": c.get("upfiles_api_key", ""),
+        }
+        payload_keys = {k: str(v).strip() for k, v in payload_keys.items() if str(v or "").strip()}
+        res = _cf_vault_call(vault_url, vault_user, vault_pass, "set", keys=payload_keys)
+        return f"☁️✅ تم حفظ وتشفير {res.get('saved', len(payload_keys))} مفتاح في Cloudflare Worker KV بنجاح!"
+    except Exception as exc:
+        return f"❌ فشل الحفظ على Cloudflare: {exc}"
+
+
+def import_secrets_json(file_obj):
+    if not file_obj:
+        return _recall_tuple("⚠️ اختار ملف subber_secrets.json الأول.")
+    try:
+        raw = json.loads(Path(str(file_obj)).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("ملف غير صالح")
+        payload = {str(k).strip(): str(v).strip() for k, v in raw.items() if isinstance(v, str) and v.strip()}
+        if payload:
+            _persist_secrets(payload)
+            if payload.get("DOOD_MIRROR") or payload.get("UQLOAD_DOMAIN"):
+                cur_s = load_settings()
+                save_upload_keys(
+                    payload.get("DOODSTREAM_API_KEY", ""),
+                    payload.get("DOOD_MIRROR", cur_s.get("dood_mirror", "https://playmogo.com")),
+                    payload.get("MP4UPLOAD_API_KEY", ""),
+                    payload.get("UQLOAD_API_KEY", ""),
+                    payload.get("UQLOAD_DOMAIN", cur_s.get("uqload_domain", "https://uqload.cx")),
+                    payload.get("STREAMWISH_API_KEY", ""),
+                    payload.get("FILEMOON_API_KEY", ""),
+                    payload.get("PIXELDRAIN_API_KEY", ""),
+                    payload.get("GOFILE_API_TOKEN", ""),
+                    payload.get("DEEPSEEK_API_KEY", ""),
+                    payload.get("UPFILES_API_KEY", ""),
+                )
+        return _recall_tuple("✅ تم استيراد وحفظ كل المفاتيح من الملف بنجاح!")
+    except Exception as exc:
+        return _recall_tuple(f"❌ فشل استيراد الملف: {exc}")
+
+
+def export_secrets_package(
+    dood_k: str, dood_m: str, mp4_k: str, uq_k: str, uq_d: str,
+    sw_k: str, fm_k: str, px_k: str, gf_t: str, ds_k: str, uf_k: str = "",
+):
+    save_upload_keys(dood_k, dood_m, mp4_k, uq_k, uq_d, sw_k, fm_k, px_k, gf_t, ds_k, uf_k)
+    c = load_settings()
+    env_pairs = [
+        ("DEEPSEEK_API_KEY", c.get("api_key", "")),
+        ("DOODSTREAM_API_KEY", c.get("dood_api_key", "")),
+        ("DOOD_MIRROR", c.get("dood_mirror", "https://playmogo.com")),
+        ("MP4UPLOAD_API_KEY", c.get("mp4upload_api_key", "")),
+        ("UQLOAD_API_KEY", c.get("uqload_api_key", "")),
+        ("UQLOAD_DOMAIN", c.get("uqload_domain", "https://uqload.cx")),
+        ("STREAMWISH_API_KEY", c.get("streamwish_api_key", "")),
+        ("FILEMOON_API_KEY", c.get("filemoon_api_key", "")),
+        ("PIXELDRAIN_API_KEY", c.get("pixeldrain_api_key", "")),
+        ("GOFILE_API_TOKEN", c.get("gofile_api_token", "")),
+        ("UPFILES_API_KEY", c.get("upfiles_api_key", "")),
+    ]
+    env_txt = "\n".join(f"{k}={v}" for k, v in env_pairs if str(v or "").strip())
+    export_path = _SECRETS_FILE if _SECRETS_FILE.is_file() else _LOCAL_SECRETS_FILE
+    try:
+        data_out = {k: str(v).strip() for k, v in env_pairs if str(v or "").strip()}
+        export_path.parent.mkdir(parents=True, exist_ok=True)
+        export_path.write_text(json.dumps(data_out, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         pass
-    _persist_secrets({"DEEPSEEK_API_KEY": api_key, "DOODSTREAM_API_KEY": dood_api_key})
-    return f"✅ تم حفظ جميع المفاتيح والإعدادات الدائمة في `{SETTINGS_FILE}`."
+    return (
+        gr.update(value=str(export_path), visible=export_path.is_file()),
+        gr.update(value=env_txt, visible=True),
+        "📤 تم تجهيز ملف `subber_secrets.json` ومتغيرات RunPod بالأسفل — احفظهم مرة واحدة عشان تستدعيهم في أي بود جديد.",
+    )
+
+
+def save_batch_size_pref(val) -> None:
+    try:
+        bsz = max(1, min(24, int(val or BATCH_SIZE)))
+        cur: Dict[str, Any] = {}
+        if SETTINGS_FILE.is_file():
+            cur = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        cur["batch_size"] = bsz
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def save_extra_qualities_pref(q720: bool, q480: bool) -> None:
+    try:
+        cur: Dict[str, Any] = {}
+        if SETTINGS_FILE.is_file():
+            cur = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        cur["extra_720p"] = bool(q720)
+        cur["extra_480p"] = bool(q480)
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def step_save_manual_sub(series_name_val: str, ep_num, file_obj) -> str:
@@ -892,6 +984,7 @@ def step_batch_process(
     manual_eps_text: str = "",
     downloaded_manifest=None,
     subtitle_choices=None,
+    extra_qualities: Optional[Tuple[int, ...]] = None,
 ):
     """Season batch mode: one or more torrent links (each may hold a whole season or more),
     download all episodes, translate + burn + compress each, and collect them into one
@@ -1104,17 +1197,33 @@ def step_batch_process(
         def _label_shared(lbl: str) -> bool:
             return list(_path_to_label.values()).count(lbl) > 1
 
+        req_variants: List[int] = sorted(
+            {int(h) for h in (extra_qualities or ()) if int(h) in (720, 480)},
+            reverse=True,
+        )
+
         def _render_key(gi: int, vh: int = 0) -> str:
             lbl = _label_of(gi)
-            if not _label_shared(lbl):
+            if not _label_shared(lbl) and not req_variants:
                 return lbl
             try:
                 tok = _path_to_quality.get(str(all_eps[gi - 1].resolve()), "")
             except Exception:
                 tok = ""
-            if not tok and vh:
+            if vh and quality_token(vh) in ("480p", "720p", "1080p", "2160p"):
                 tok = quality_token(vh)
+            elif not tok and vh:
+                tok = quality_token(vh)
+            elif req_variants and not tok:
+                tok = "1080p"
             return f"{lbl} · {tok}" if tok else f"{lbl} · نسخة {gi}"
+
+        def _variant_out_path(gi: int, height: int) -> Path:
+            return part_dir_for(gi) / (branded_stem(f"{series_dot}.{_label_of(gi)}", f"{int(height)}p") + ".mp4")
+
+        def _targets_for_height(src_vh: int) -> List[int]:
+            base_h = int(src_vh or 1080)
+            return [th for th in req_variants if base_h > th + 20]
 
         def _work_name(gi: int) -> str:
             # فولدرات العمل والفحص لازم تفضل فريدة لما نسختين يشتركوا في نفس الرقم
@@ -1189,18 +1298,7 @@ def step_batch_process(
         glossary_box: Dict[str, Any] = {"val": {}}  # صندوق مشترك: التجهيز المبكر بيحدثه في الخلفية
         last_ass: Optional[str] = None
 
-        # ☁️ نسخ احتياطي على Google Drive: البود مؤقت وكل حاجة بتتمسح لما يتقفل
-        _st = load_settings()
-        drv_remote = str(_st.get("gdrive_remote", "gdrive")).strip() or "gdrive"
-        drv_folder = str(_st.get("gdrive_folder", "Runpod_Anime")).strip() or "Runpod_Anime"
-        drive_ok = rclone_remote_configured(drv_remote) if downloaded_manifest is None else False
-        if drive_ok:
-            push("☁️ Google Drive متربط — هيتم رفع كل حلقة أول بأول + حفظ الذاكرة والقاموس.")
-            drive_download_file(drv_remote, f"{drv_folder}/_state/{series_safe}", "_translation_memory.json", str(series_root / "_translation_memory.json"))
-            if drive_download_file(drv_remote, f"{drv_folder}/_state/glossaries", f"{_glossary_slug(series_name)}.json", str(_glossary_dir() / f"{_glossary_slug(series_name)}.json")):
-                push("♻️ تم استرجاع قاموس الأنمي من Drive — الأسماء والمصطلحات زي ما وصلتله آخر مرة.")
-        else:
-            push("⚠️ Google Drive مش متربط (rclone) — الشغل هيتحفظ محلياً بس وهيتمسح لو البود اتقفل!")
+        push("💾 الترجمة والحرق شغالين مع حفظ الذاكرة والقاموس محلياً على البود.")
 
         # ذاكرة ترجمة الموسم: الأسطر المكررة (الأوبنينج/الإندينج) تترجم مرة واحدة فقط
         tmem_path = series_root / "_translation_memory.json"
@@ -1242,8 +1340,16 @@ def step_batch_process(
                 if legacy0.exists() and legacy0.stat().st_size > 1024 * 1024:
                     found0 = legacy0
             if found0 is not None:
-                skip_set.add(gi0)
-                rendered[_render_key(gi0)] = str(found0)
+                try:
+                    _, _fvh, _, _ = probe_video_info(str(found0))
+                except Exception:
+                    _fvh = 1080
+                _vpaths = [(th, _variant_out_path(gi0, th)) for th in _targets_for_height(_fvh)]
+                if all(vp.is_file() and vp.stat().st_size > 1024 * 1024 for _, vp in _vpaths):
+                    skip_set.add(gi0)
+                    rendered[_render_key(gi0, _fvh)] = str(found0)
+                    for th, vp in _vpaths:
+                        rendered[_render_key(gi0, th)] = str(vp)
         if skip_set:
             push(f"⏭️ {len(skip_set)} حلقة جاهزة مسبقاً — هتتخطى من غير تجهيز.")
 
@@ -1539,71 +1645,88 @@ def step_batch_process(
                             _vh0 = 0
                         out_mp4 = part_dir_for(gi) / (branded_stem(f"{series_dot}.{ep_label}", quality_token(_vh0)) + ".mp4")
                         push(f"━━━━━━ {ep_label} ({gi}/{total}): {vid.name} ━━━━━━")
-                        if gi in manual_set:
-                            card["step"] = "مستني ملف الترجمة اليدوي"
-                            prep = _wait_manual_ass(gi, vid, _bg_log)  # من غير prep_lock: مفيش ترجمة AI ولا ذاكرة هنا
+                        prep = None
+                        need_burn = not (out_mp4.is_file() and out_mp4.stat().st_size > 1024 * 1024)
+                        if need_burn:
+                            if gi in manual_set:
+                                card["step"] = "مستني ملف الترجمة اليدوي"
+                                prep = _wait_manual_ass(gi, vid, _bg_log)  # من غير prep_lock: مفيش ترجمة AI ولا ذاكرة هنا
+                            else:
+                                card["step"] = "تجهيز الترجمة"
+                                with prep_lock:
+                                    prep = _prep_episode(gi, vid, _bg_log)
+                            prep_results[gi] = prep
+                            card["pct"] = 5.0
+
+                            frame_ts = {"t": 0.0}
+
+                            def _burn_prog(p, met, det, _c=card, _vid=vid):
+                                _c["pct"] = 5.0 + float(p) * 0.65
+                                _c["step"] = str(met)
+                                now_m = time.monotonic()
+                                if now_m - frame_ts["t"] >= 4.0:
+                                    frame_ts["t"] = now_m
+                                    f = extract_card_frame(str(_vid), float(p) / 100.0)
+                                    if f:
+                                        _c["frame"] = f
+
+                            burn_then_optional_compress(
+                                video_path=str(vid),
+                                ass_path=str(prep["ep_ass"]),
+                                output_path=str(out_mp4),
+                                fonts_dir=str(FONTS_DIR),
+                                codec=codec,
+                                cq=int(cq),
+                                compress_after=bool((subtitle_choices or {}).get(str(vid.resolve()), {}).get("compress", False)),
+                                preset=preset,
+                                x265_preset=x265_preset,
+                                audio_bitrate=audio_bitrate,
+                                logo_path=str(LOGO_FILE) if LOGO_FILE.is_file() else "",
+                                logo_position=logo_position,
+                                logo_opacity=float(logo_opacity),
+                                logo_scale=float(logo_scale),
+                                log_cb=push,
+                                progress_cb=_burn_prog,
+                            )
+                            card["pct"] = 72.0
+                            card["step"] = "فحص الجودة"
+                            qc_burned_episode(
+                                str(vid), str(out_mp4),
+                                ass_path=str(prep["ep_ass"]),
+                                expected_lines=len(prep["entries"]),
+                                qc_dir=str(series_root / "_qc" / _work_name(gi)),
+                                log_cb=push,
+                                progress_cb=lambda p, m, d: card.update({"pct": 72.0 + float(p) * 0.06}),
+                            )
                         else:
-                            card["step"] = "تجهيز الترجمة"
-                            with prep_lock:
-                                prep = _prep_episode(gi, vid, _bg_log)
-                        prep_results[gi] = prep
-                        card["pct"] = 5.0
-
-                        frame_ts = {"t": 0.0}
-
-                        def _burn_prog(p, met, det, _c=card, _vid=vid):
-                            _c["pct"] = 5.0 + float(p) * 0.75
-                            _c["step"] = str(met)
-                            now_m = time.monotonic()
-                            if now_m - frame_ts["t"] >= 4.0:
-                                frame_ts["t"] = now_m
-                                f = extract_card_frame(str(_vid), float(p) / 100.0)
-                                if f:
-                                    _c["frame"] = f
-
-                        burn_then_optional_compress(
-                            video_path=str(vid),
-                            ass_path=str(prep["ep_ass"]),
-                            output_path=str(out_mp4),
-                            fonts_dir=str(FONTS_DIR),
-                            codec=codec,
-                            cq=int(cq),
-                            compress_after=bool((subtitle_choices or {}).get(str(vid.resolve()), {}).get("compress", False)),
-                            preset=preset,
-                            x265_preset=x265_preset,
-                            audio_bitrate=audio_bitrate,
-                            logo_path=str(LOGO_FILE) if LOGO_FILE.is_file() else "",
-                            logo_position=logo_position,
-                            logo_opacity=float(logo_opacity),
-                            logo_scale=float(logo_scale),
-                            log_cb=push,
-                            progress_cb=_burn_prog,
-                        )
-                        card["pct"] = 82.0
-                        card["step"] = "فحص الجودة"
-                        qc_burned_episode(
-                            str(vid), str(out_mp4),
-                            ass_path=str(prep["ep_ass"]),
-                            expected_lines=len(prep["entries"]),
-                            qc_dir=str(series_root / "_qc" / _work_name(gi)),
-                            log_cb=push,
-                            progress_cb=lambda p, m, d: card.update({"pct": 82.0 + float(p) * 0.06}),
-                        )
+                            push(f"⏭️ {ep_label}: النسخة الأساسية جاهزة بالفعل ({out_mp4.name}) — استكمال الجودات الإضافية...")
                         rendered[_render_key(gi, _vh0)] = str(out_mp4)
-                        if drive_ok:
-                            try:
-                                card["step"] = "نسخ احتياطي Drive"
-                                upload_to_rclone(
-                                    str(out_mp4), drv_remote, f"{drv_folder}/{series_safe}",
-                                    generate_link=False, log_cb=push,
-                                    progress_cb=lambda p, m, d: card.update({"pct": 88.0 + float(p) * 0.06}),
-                                )
-                                with state_lock:
-                                    for _sf, _sub in ((tmem_path, f"_state/{series_safe}"), (_glossary_dir() / f"{_glossary_slug(series_name)}.json", "_state/glossaries")):
-                                        if _sf.is_file():
-                                            upload_to_rclone(str(_sf), drv_remote, f"{drv_folder}/{_sub}", generate_link=False, log_cb=push)
-                            except Exception as up_exc:
-                                push(f"⚠️ فشل النسخ الاحتياطي لـ {ep_label} على Drive: {up_exc} — الحلقة محفوظة محلياً ومكملين.")
+
+                        _v_targets = _targets_for_height(_vh0)
+                        for _vi, _th in enumerate(_v_targets):
+                            _vp = _variant_out_path(gi, _th)
+                            if _vp.is_file() and _vp.stat().st_size > 1024 * 1024:
+                                push(f"⏭️ {ep_label} ({_th}p): موجودة بالفعل ({_vp.name})")
+                                rendered[_render_key(gi, _th)] = str(_vp)
+                                continue
+                            _span = 16.0 / max(1, len(_v_targets))
+                            _base = 78.0 + _vi * _span
+                            card["step"] = f"تحويل {_th}p"
+                            transcode_burned_variant(
+                                str(out_mp4),
+                                str(_vp),
+                                target_height=_th,
+                                codec=codec,
+                                cq=int(cq),
+                                preset=preset,
+                                x265_preset=x265_preset,
+                                audio_bitrate=audio_bitrate,
+                                log_cb=push,
+                                progress_cb=lambda p, m, d, _c=card, _b=_base, _s=_span, _q=_th: _c.update({"pct": _b + (float(p) / 100.0) * _s, "step": f"{_q}p · {m}"}),
+                            )
+                            rendered[_render_key(gi, _th)] = str(_vp)
+                            push(f"🎞️ {ep_label}: تم إنشاء نسخة {_th}p ({_vp.name})")
+
                         if enable_telegram:
                             if not tgchan or not tgchan.is_ready():
                                 if not tg_warned["v"]:
@@ -1617,7 +1740,8 @@ def step_batch_process(
                                         time.sleep(tgchan.UPLOAD_GAP_SECONDS)
                                 except Exception as tg_exc:
                                     push(f"⚠️ فشل رفع {ep_label} على تيليجرام: {tg_exc} — الحلقة محفوظة ومكملين.")
-                        shutil.rmtree(str(prep["work_dir"]), ignore_errors=True)
+                        if prep is not None:
+                            shutil.rmtree(str(prep["work_dir"]), ignore_errors=True)
                         if cleanup_temp and vid.resolve().is_relative_to(RAW_CACHE_ROOT.resolve()):
                             try:
                                 vid.unlink(missing_ok=True)
@@ -1681,114 +1805,120 @@ def step_batch_process(
             push(f"━━━━━━ {ep_label} ({gi}/{total}): {vid.name} ━━━━━━")
 
             try:
-                # استهلاك التجهيز المبكر للحلقة دي (مع الانتظار لو لسه شغال)
                 prep = None
-                if gi in manual_set:
-                    prep = yield from run_live(
-                        _wait_manual_ass,
-                        gi, vid,
-                        badge=f"MANUAL SUB [{ep_label} {gi}/{total}]",
-                        title=f"الحلقة {gi} من {total}: ترجمة يدوية — مستنية رفع الملف من قسم ✍️ الترجمة اليدوية...",
-                        accepts_progress_cb=False,
-                    )
-                    push(f"✓ {ep_label}: ملف الترجمة اليدوي اتقري وجاهز للحرق.")
-                pt = prep_box.get("thread")
-                if pt is not None:
-                    same = prep_box.get("gi") == gi
-                    if same and pt.is_alive():
-                        push(f"⏳ الشغل الحالي خلص قبل تجهيز {ep_label} — مستنيين الترجمة تكمل...")
-                        while pt.is_alive():
-                            last_log = logs[-1] if logs else "..."
-                            yield pack(render_progress_hud(
-                                0.0,
-                                f"PREP [{ep_label} {gi}/{total}]",
-                                f"تجهيز الحلقة {gi} من {total}: سحب ترجمة/تفريغ + ترجمة بالذكاء الاصطناعي...",
-                                str(last_log)[-110:],
-                                "الخلفية شغالة — أول ما تخلص يبدأ الحرق فوراً",
-                                mode="cyan",
-                                overall_pct=((gi - 1) / total) * 100.0,
-                                grind_label=f"طحن الموسم: {gi - 1} من {total}",
-                            ))
-                            time.sleep(0.4)
-                    pt.join()
-                    if same and prep_box.get("error") is None and prep_box.get("result"):
-                        prep = prep_box["result"]
-                        push(f"⚡ {ep_label}: التجهيز المبكر جاهز — الحرق هيبدأ على طول من غير انتظار.")
-                    elif same and prep_box.get("error") is not None:
-                        push(f"⚠️ التجهيز المبكر لـ {ep_label} فشل: {prep_box['error']} — هنجهزها دلوقتي بالطريقة العادية.")
-                    prep_box.clear()
-
-                if prep is None:
-                    # خطة بديلة: تجهيز مباشر في الخيط الرئيسي (أول مرة أو بعد فشل التجهيز المبكر)
-                    prep = yield from run_live(
-                        _prep_episode,
-                        gi, vid,
-                        badge=f"PREP [{ep_label} {gi}/{total}]",
-                        title=f"تجهيز الحلقة {gi} من {total}: سحب ترجمة/تفريغ + ترجمة...",
-                        accepts_progress_cb=False,
-                    )
-                    push(f"✓ {ep_label}: الترجمة وملف الـ ASS جاهزين.")
-
-                last_ass = str(prep["ep_ass"])
-
-                # ابدأ تجهيز الحلقة اللي بعدها في الخلفية قبل ما الحرق يبدأ
-                _start_bg_prep(_next_pending(gi + 1))
-
-                burn_vid = str(vid)
-
-                yield from run_live(
-                    burn_then_optional_compress,
-                    video_path=burn_vid,
-                    ass_path=str(prep["ep_ass"]),
-                    output_path=str(out_mp4),
-                    fonts_dir=str(FONTS_DIR),
-                    codec=codec,
-                    cq=int(cq),
-                    compress_after=bool((subtitle_choices or {}).get(str(vid.resolve()), {}).get("compress", False)),
-                    preset=preset,
-                    x265_preset=x265_preset,
-                    audio_bitrate=audio_bitrate,
-                    logo_path=str(LOGO_FILE) if LOGO_FILE.is_file() else "",
-                    logo_position=logo_position,
-                    logo_opacity=float(logo_opacity),
-                    logo_scale=float(logo_scale),
-                    badge=f"BURN / OPTIONAL COMPRESS [{ep_label} {gi}/{total}]",
-                    title=f"حرق ثم ضغط اختياري للحلقة {gi} من {total} ({codec})...",
-                    accepts_progress_cb=True,
-                )
-                yield from run_live(
-                    qc_burned_episode,
-                    burn_vid, str(out_mp4),
-                    ass_path=str(prep["ep_ass"]),
-                    expected_lines=len(prep["entries"]),
-                    qc_dir=str(series_root / "_qc" / _work_name(gi)),
-                    badge=f"QC [{ep_label} {gi}/{total}]",
-                    title=f"فحص جودة حلقة {gi} من {total} بعد الحرق...",
-                    accepts_progress_cb=True,
-                )
-                rendered[_render_key(gi, _vh0)] = str(out_mp4)
-                if drive_ok:
-                    try:
-                        yield from run_live(
-                            upload_to_rclone,
-                            str(out_mp4), drv_remote, f"{drv_folder}/{series_safe}",
-                            generate_link=False,
-                            badge=f"DRIVE BACKUP [{ep_label} {gi}/{total}]",
-                            title=f"نسخ احتياطي لحلقة {gi} من {total} على Google Drive...",
-                            accepts_progress_cb=True,
+                need_burn = not (out_mp4.is_file() and out_mp4.stat().st_size > 1024 * 1024)
+                if need_burn:
+                    # استهلاك التجهيز المبكر للحلقة دي (مع الانتظار لو لسه شغال)
+                    if gi in manual_set:
+                        prep = yield from run_live(
+                            _wait_manual_ass,
+                            gi, vid,
+                            badge=f"MANUAL SUB [{ep_label} {gi}/{total}]",
+                            title=f"الحلقة {gi} من {total}: ترجمة يدوية — مستنية رفع الملف من قسم ✍️ الترجمة اليدوية...",
+                            accepts_progress_cb=False,
                         )
-                        for _sf, _sub in ((tmem_path, f"_state/{series_safe}"), (_glossary_dir() / f"{_glossary_slug(series_name)}.json", "_state/glossaries")):
-                            if _sf.is_file():
-                                yield from run_live(
-                                    upload_to_rclone,
-                                    str(_sf), drv_remote, f"{drv_folder}/{_sub}",
-                                    generate_link=False,
-                                    badge=f"STATE BACKUP [{ep_label}]",
-                                    title="حفظ ذاكرة الترجمة والقاموس على Drive...",
-                                    accepts_progress_cb=False,
-                                )
-                    except Exception as up_exc:
-                        push(f"⚠️ فشل النسخ الاحتياطي لـ {ep_label} على Drive: {up_exc} — الحلقة محفوظة محلياً ومكملين.")
+                        push(f"✓ {ep_label}: ملف الترجمة اليدوي اتقري وجاهز للحرق.")
+                    pt = prep_box.get("thread")
+                    if pt is not None:
+                        same = prep_box.get("gi") == gi
+                        if same and pt.is_alive():
+                            push(f"⏳ الشغل الحالي خلص قبل تجهيز {ep_label} — مستنيين الترجمة تكمل...")
+                            while pt.is_alive():
+                                last_log = logs[-1] if logs else "..."
+                                yield pack(render_progress_hud(
+                                    0.0,
+                                    f"PREP [{ep_label} {gi}/{total}]",
+                                    f"تجهيز الحلقة {gi} من {total}: سحب ترجمة/تفريغ + ترجمة بالذكاء الاصطناعي...",
+                                    str(last_log)[-110:],
+                                    "الخلفية شغالة — أول ما تخلص يبدأ الحرق فوراً",
+                                    mode="cyan",
+                                    overall_pct=((gi - 1) / total) * 100.0,
+                                    grind_label=f"طحن الموسم: {gi - 1} من {total}",
+                                ))
+                                time.sleep(0.4)
+                        pt.join()
+                        if same and prep_box.get("error") is None and prep_box.get("result"):
+                            prep = prep_box["result"]
+                            push(f"⚡ {ep_label}: التجهيز المبكر جاهز — الحرق هيبدأ على طول من غير انتظار.")
+                        elif same and prep_box.get("error") is not None:
+                            push(f"⚠️ التجهيز المبكر لـ {ep_label} فشل: {prep_box['error']} — هنجهزها دلوقتي بالطريقة العادية.")
+                        prep_box.clear()
+
+                    if prep is None:
+                        # خطة بديلة: تجهيز مباشر في الخيط الرئيسي (أول مرة أو بعد فشل التجهيز المبكر)
+                        prep = yield from run_live(
+                            _prep_episode,
+                            gi, vid,
+                            badge=f"PREP [{ep_label} {gi}/{total}]",
+                            title=f"تجهيز الحلقة {gi} من {total}: سحب ترجمة/تفريغ + ترجمة...",
+                            accepts_progress_cb=False,
+                        )
+                        push(f"✓ {ep_label}: الترجمة وملف الـ ASS جاهزين.")
+
+                    last_ass = str(prep["ep_ass"])
+
+                    # ابدأ تجهيز الحلقة اللي بعدها في الخلفية قبل ما الحرق يبدأ
+                    _start_bg_prep(_next_pending(gi + 1))
+
+                    burn_vid = str(vid)
+
+                    yield from run_live(
+                        burn_then_optional_compress,
+                        video_path=burn_vid,
+                        ass_path=str(prep["ep_ass"]),
+                        output_path=str(out_mp4),
+                        fonts_dir=str(FONTS_DIR),
+                        codec=codec,
+                        cq=int(cq),
+                        compress_after=bool((subtitle_choices or {}).get(str(vid.resolve()), {}).get("compress", False)),
+                        preset=preset,
+                        x265_preset=x265_preset,
+                        audio_bitrate=audio_bitrate,
+                        logo_path=str(LOGO_FILE) if LOGO_FILE.is_file() else "",
+                        logo_position=logo_position,
+                        logo_opacity=float(logo_opacity),
+                        logo_scale=float(logo_scale),
+                        badge=f"BURN / OPTIONAL COMPRESS [{ep_label} {gi}/{total}]",
+                        title=f"حرق ثم ضغط اختياري للحلقة {gi} من {total} ({codec})...",
+                        accepts_progress_cb=True,
+                    )
+                    yield from run_live(
+                        qc_burned_episode,
+                        burn_vid, str(out_mp4),
+                        ass_path=str(prep["ep_ass"]),
+                        expected_lines=len(prep["entries"]),
+                        qc_dir=str(series_root / "_qc" / _work_name(gi)),
+                        badge=f"QC [{ep_label} {gi}/{total}]",
+                        title=f"فحص جودة حلقة {gi} من {total} بعد الحرق...",
+                        accepts_progress_cb=True,
+                    )
+                else:
+                    push(f"⏭️ {ep_label}: النسخة الأساسية جاهزة بالفعل ({out_mp4.name}) — إنشاء الجودات الإضافية فقط...")
+                rendered[_render_key(gi, _vh0)] = str(out_mp4)
+
+                for _th in _targets_for_height(_vh0):
+                    _vp = _variant_out_path(gi, _th)
+                    if _vp.is_file() and _vp.stat().st_size > 1024 * 1024:
+                        push(f"⏭️ {ep_label} ({_th}p): موجودة بالفعل ({_vp.name})")
+                        rendered[_render_key(gi, _th)] = str(_vp)
+                        continue
+                    yield from run_live(
+                        transcode_burned_variant,
+                        str(out_mp4),
+                        str(_vp),
+                        target_height=_th,
+                        codec=codec,
+                        cq=int(cq),
+                        preset=preset,
+                        x265_preset=x265_preset,
+                        audio_bitrate=audio_bitrate,
+                        badge=f"QUALITY · {_th}p [{ep_label} {gi}/{total}]",
+                        title=f"إنشاء جودة {_th}p للحلقة {gi} من {total} بعد الحرق ({codec})...",
+                        accepts_progress_cb=True,
+                    )
+                    rendered[_render_key(gi, _th)] = str(_vp)
+                    push(f"🎞️ {ep_label}: تم إنشاء نسخة {_th}p ({_vp.name})")
+
                 if enable_telegram:
                     if not tgchan or not tgchan.is_ready():
                         if not tg_warned["v"]:
@@ -1805,7 +1935,8 @@ def step_batch_process(
                             time.sleep(tgchan.UPLOAD_GAP_SECONDS)  # فاصل هادي عشان تيليجرام ما يقيّدش الحساب
                         except Exception as tg_exc:
                             push(f"⚠️ فشل رفع {ep_label} على تيليجرام: {tg_exc} — الحلقة محفوظة ومكملين.")
-                shutil.rmtree(str(prep["work_dir"]), ignore_errors=True)
+                if prep is not None:
+                    shutil.rmtree(str(prep["work_dir"]), ignore_errors=True)
                 if cleanup_temp and vid.resolve().is_relative_to(RAW_CACHE_ROOT.resolve()):
                     try:
                         vid.unlink(missing_ok=True)
@@ -1847,29 +1978,30 @@ def step_batch_process(
                 push(f"⚠️ تعذر تجهيز نسخة المعاينة السريعة: {pv_exc} — المعاينة هتستخدم الملف الأصلي.")
                 preview_file = first_video
         done_n, fail_n = len(rendered), len(failed)
+        done_eps = len({k.split(" · ")[0] for k in rendered})
 
         if fail_n:
             push(f"⚠️ حلقات فشلت ({fail_n}):")
             for f_ in failed:
                 push(f"   • {f_}")
 
-        push(f"✅ اكتمل الموسم! {done_n}/{total} حلقة جاهزة في: {series_root}")
+        push(f"✅ اكتمل الموسم! {done_eps}/{total} حلقة ({done_n} ملف MP4) جاهزة في: {series_root}")
         done_hud = render_progress_hud(
             100.0 if not fail_n else 97.0,
             "SEASON COMPLETE" if not fail_n else "SEASON DONE WITH ERRORS",
-            f"تم إنتاج {done_n} من {total} حلقة" + (f" · {fail_n} فشلت" if fail_n else " بنجاح كامل!"),
+            f"تم إنتاج {done_eps} من {total} حلقة ({done_n} ملف)" + (f" · {fail_n} فشلت" if fail_n else " بنجاح كامل!"),
             f"الفولدر: {series_root}" + (" · مقسم ×35" if split_parts else ""),
             f"{done_n} MP4",
             mode="done" if not fail_n else "error",
-            overall_pct=(done_n / total) * 100.0,
-            grind_label=f"طحن الموسم: {done_n} من {total}",
+            overall_pct=min(100.0, (done_eps / max(1, total)) * 100.0),
+            grind_label=f"طحن الموسم: {done_eps} من {total}",
         )
         # نفس فصل التحديثات: لوحة الإتمام وزرار [S-PORTAL] فوراً بدون انتظار تحويل المعاينة
         yield pack(
             done_hud,
             local_dd=gr.update(choices=all_local),
             raw_dd=gr.update(choices=[""] + list_cached_raw_videos()),
-            vids_val=list(rendered.values())[:40],
+            vids_val=list(rendered.values())[:100],
             ass_val=last_ass,
             state_val={"folder": str(series_root), "files": rendered},
             g2=gr.update(visible=True),
@@ -1913,27 +2045,71 @@ def step_batch_process(
 
 def step2_approve_and_upload(
     job_state: Dict,
-    enable_dood: bool, dood_api_key: str,
-    enable_gdrive: bool, gdrive_remote: str, gdrive_folder: str,
+    enable_dood: bool, dood_api_key: str, dood_mirror: str,
+    enable_mp4upload: bool, mp4upload_key: str,
+    enable_uqload: bool, uqload_key: str, uqload_domain: str,
+    enable_streamwish: bool, streamwish_key: str,
+    enable_filemoon: bool, filemoon_key: str,
+    enable_pixeldrain: bool, pixeldrain_key: str,
+    enable_gofile: bool, gofile_token: str,
     enable_telegram: bool = False, series_name: str = "", series_pick: str = "",
     status_box: Optional[Dict] = None,
+    enable_upfiles: bool = False, upfiles_key: str = "",
 ):
     def _set_state(value: str) -> None:
         if status_box is not None:
             status_box["state"] = value
 
-    _set_state("none" if not (enable_dood or enable_gdrive or enable_telegram) else "pending")
+    any_host = any((
+        enable_dood, enable_mp4upload, enable_uqload,
+        enable_streamwish, enable_filemoon, enable_pixeldrain,
+        enable_gofile, enable_upfiles, enable_telegram,
+    ))
+    _set_state("none" if not any_host else "pending")
     if not job_state or not job_state.get("files"):
         _set_state("failed")
         yield (
-            render_progress_hud(0.0, "S-PORTAL · NO FILES", "شغّل المرحلة [STRIKE] للمعاينة أولاً قبل الرفع.", "—", "—", mode="error"),
+            render_progress_hud(0.0, "S-PORTAL · NO FILES", "شغّل المرحلة للمعاينة أولاً قبل الرفع.", "—", "—", mode="error"),
             "⚠️ لا توجد فيديوهات جاهزة للرفع حالياً.",
+            "",
+            "",
+            "",
             "",
         )
         return
 
+    _saved_cfg = load_settings()
+    dood_api_key = (dood_api_key or "").strip() or _saved_cfg.get("dood_api_key", "")
+    dood_mirror = (dood_mirror or "").strip() or _saved_cfg.get("dood_mirror", "https://playmogo.com")
+    mp4upload_key = (mp4upload_key or "").strip() or _saved_cfg.get("mp4upload_api_key", "")
+    uqload_key = (uqload_key or "").strip() or _saved_cfg.get("uqload_api_key", "")
+    uqload_domain = (uqload_domain or "").strip() or _saved_cfg.get("uqload_domain", "https://uqload.cx")
+    streamwish_key = (streamwish_key or "").strip() or _saved_cfg.get("streamwish_api_key", "")
+    filemoon_key = (filemoon_key or "").strip() or _saved_cfg.get("filemoon_api_key", "")
+    pixeldrain_key = (pixeldrain_key or "").strip() or _saved_cfg.get("pixeldrain_api_key", "")
+    gofile_token = (gofile_token or "").strip() or _saved_cfg.get("gofile_api_token", "")
+    upfiles_key = (upfiles_key or "").strip() or _saved_cfg.get("upfiles_api_key", "")
+    save_upload_keys(
+        dood_api_key, dood_mirror,
+        mp4upload_key, uqload_key, uqload_domain,
+        streamwish_key, filemoon_key, pixeldrain_key, gofile_token,
+        upfiles_key_v=upfiles_key,
+    )
+
     logs: List[str] = []
     links_report: List[str] = [f"📁 مسار الحفظ المحلي على RunPod:\n  {job_state['folder']}\n"]
+    watch_box_lines: List[str] = []
+    dl_box_lines: List[str] = []
+    bulk_watch_lines: List[str] = []
+    bulk_dl_lines: List[str] = []
+
+    def _quality_tags(mp4_path: str, label: str) -> Tuple[str, str]:
+        txt = f"{label} {Path(mp4_path).name}"
+        if "480" in txt or "SD" in txt.upper():
+            return "SD", "480p"
+        if "720" in txt:
+            return "HD", "720p"
+        return "FHD", "1080p"
 
     def push(msg: str) -> None:
         line = f"[{time.strftime('%H:%M:%S')}] {msg}"
@@ -1944,23 +2120,29 @@ def step2_approve_and_upload(
     push(f"🗂️ نسخة دائمة من هذا السجل تُحفظ تلقائياً في: {RUN_LOG_FILE}")
 
     def run_upload_live(fn: Callable, *args, badge: str, title: str, **kwargs):
-        ev_q: "queue.Queue[Tuple[str, object]]" = queue.Queue()
-        res_box: Dict[str, object] = {}
-        kwargs["log_cb"] = lambda m: ev_q.put(("log", m))
-        kwargs["progress_cb"] = lambda p, met, det: ev_q.put(("prog", (p, met, det)))
+        ev_q: queue.Queue = queue.Queue()
+        res_box: Dict[str, Any] = {}
+        last_log_t = {"v": 0.0}
 
-        def _worker():
+        def _prog(pct: float, metrics: str, detail: str) -> None:
+            ev_q.put(("prog", (pct, metrics, detail)))
+            now_t = time.monotonic()
+            if now_t - last_log_t["v"] >= 5.0:
+                last_log_t["v"] = now_t
+                ev_q.put(("log", f"[{badge}] {pct:.0f}% | {metrics}"))
+
+        def _runner() -> None:
             try:
-                res_box["val"] = fn(*args, **kwargs)
-            except BaseException as e:
-                res_box["err"] = e
+                res_box["val"] = fn(*args, log_cb=lambda m: ev_q.put(("log", m)), progress_cb=_prog, **kwargs)
+            except Exception as exc:
+                res_box["err"] = exc
 
-        t = threading.Thread(target=_worker, daemon=True)
+        t = threading.Thread(target=_runner, daemon=True)
         t.start()
-        cur_pct, cur_met, cur_det = 1.0, "جاري الاتصال بالسحابة...", ""
-        dirty = True
+        cur_pct, cur_met, cur_det = 0.0, "بدء الرفع...", ""
         last_y = 0.0
         while t.is_alive() or not ev_q.empty():
+            dirty = False
             try:
                 items = [ev_q.get(timeout=0.25)]
             except queue.Empty:
@@ -1980,49 +2162,141 @@ def step2_approve_and_upload(
             if dirty and (now_m - last_y >= 0.35 or not t.is_alive()):
                 last_y = now_m
                 dirty = False
+                bulk_now = "\n".join(bulk_watch_lines + ([""] if bulk_watch_lines and bulk_dl_lines else []) + bulk_dl_lines)
                 yield (
                     render_progress_hud(cur_pct, badge, title, cur_met, cur_det, mode="violet"),
                     "\n".join(logs[-150:]),
+                    "\n".join(watch_box_lines),
+                    "\n".join(dl_box_lines),
                     "\n".join(links_report),
+                    bulk_now,
                 )
         if "err" in res_box:
             raise res_box["err"]  # type: ignore[misc]
         return res_box.get("val")
 
+    xfs_targets = [
+        ("dood", "Dood", enable_dood, dood_api_key, dood_mirror or "https://playmogo.com"),
+        ("mp4upload", "Mp4upload", enable_mp4upload, mp4upload_key, ""),
+        ("uqload", "Uqload", enable_uqload, uqload_key, uqload_domain or "https://uqload.cx"),
+        ("streamwish", "Streamwish", enable_streamwish, streamwish_key, ""),
+        ("filemoon", "Filemoon", enable_filemoon, filemoon_key, ""),
+    ]
+
+    success_uploads = 0
+    failed_uploads = 0
+
     try:
         for q_label, mp4_path in job_state["files"].items():
-            links_report.append(f"=== جودة {q_label} ({Path(mp4_path).name}) ===")
-            links_report.append(f"  Local Path: {mp4_path}")
+            try:
+                ep_n = int(extract_episode_number(Path(mp4_path).name) or 0)
+            except Exception:
+                ep_n = 0
+            if ep_n <= 0:
+                m_gi = re.search(r"ep0*(\d+)", str(q_label), re.I)
+                ep_n = int(m_gi.group(1)) if m_gi else 1
+            srv_qual, dl_qual = _quality_tags(mp4_path, str(q_label))
 
-            if enable_dood:
-                dood_res = yield from run_upload_live(
-                    upload_to_doodstream, mp4_path, dood_api_key,
-                    badge=f"S-PORTAL · DOODSTREAM [{q_label}]", title=f"جاري رفع نسخة {q_label} على DoodStream...",
-                )
-                links_report.append(f"  DoodStream Watch: {dood_res['watch_url']}")
-                links_report.append(f"  DoodStream Embed: {dood_res['embed_url']}")
+            links_report.append(f"=== حلقة {ep_n} [{dl_qual}] ({Path(mp4_path).name}) ===")
+            ep_watch_rows: List[str] = []
+            ep_dl_rows: List[str] = []
 
-            if enable_gdrive:
-                gd_res = yield from run_upload_live(
-                    upload_to_rclone, mp4_path, gdrive_remote, gdrive_folder, generate_link=False,
-                    badge=f"S-PORTAL · GOOGLE DRIVE [{q_label}]", title=f"جاري رفع نسخة {q_label} على Google Drive...",
-                )
-                links_report.append(f"  Google Drive: {gd_res}")
-            links_report.append("")
+            for host_id, srv_name, is_on, host_key, dom_ov in xfs_targets:
+                if not is_on:
+                    continue
+                try:
+                    hres = yield from run_upload_live(
+                        upload_to_xfs_host, host_id, mp4_path, host_key,
+                        domain_override=dom_ov,
+                        badge=f"UPLOAD · {srv_name.upper()} [EP{ep_n} {dl_qual}]",
+                        title=f"رفع الحلقة {ep_n} ({dl_qual}) على {srv_name}...",
+                    )
+                    if hres.get("embed_url"):
+                        links_report.append(f"  {srv_name} Embed: {hres['embed_url']}")
+                        ep_watch_rows.append(f"{srv_name} ({srv_qual}): {hres['embed_url']}")
+                        bulk_watch_lines.append(f"{ep_n} | {srv_name} | {srv_qual} | {hres['embed_url']}")
+                    if hres.get("download_url"):
+                        links_report.append(f"  {srv_name} Download: {hres['download_url']}")
+                        ep_dl_rows.append(f"{srv_name} ({dl_qual}): {hres['download_url']}")
+                        bulk_dl_lines.append(f"[DL] {ep_n} | {srv_name} | {dl_qual} | مترجم | {hres['download_url']}")
+                    success_uploads += 1
+                except Exception as host_exc:
+                    failed_uploads += 1
+                    push(f"⚠️ فشل رفع EP{ep_n} على {srv_name}: {host_exc} — مكملين باقي السيرفرات.")
+                    links_report.append(f"  {srv_name}: ❌ فشل ({host_exc})")
+
+            if enable_pixeldrain:
+                try:
+                    px_res = yield from run_upload_live(
+                        upload_to_pixeldrain, mp4_path, pixeldrain_key,
+                        badge=f"UPLOAD · PIXELDRAIN [EP{ep_n} {dl_qual}]",
+                        title=f"رفع الحلقة {ep_n} ({dl_qual}) على Pixeldrain...",
+                    )
+                    if px_res.get("embed_url"):
+                        links_report.append(f"  Pixeldrain Embed: {px_res['embed_url']}")
+                        ep_watch_rows.append(f"Pixeldrain ({srv_qual}): {px_res['embed_url']}")
+                        bulk_watch_lines.append(f"{ep_n} | Pixeldrain | {srv_qual} | {px_res['embed_url']}")
+                    if px_res.get("download_url"):
+                        links_report.append(f"  Pixeldrain Download: {px_res['download_url']}")
+                        ep_dl_rows.append(f"Pixeldrain ({dl_qual}): {px_res['download_url']}")
+                        bulk_dl_lines.append(f"[DL] {ep_n} | Pixeldrain | {dl_qual} | مترجم | {px_res['download_url']}")
+                    success_uploads += 1
+                except Exception as px_exc:
+                    failed_uploads += 1
+                    push(f"⚠️ فشل رفع EP{ep_n} على Pixeldrain: {px_exc}")
+                    links_report.append(f"  Pixeldrain: ❌ فشل ({px_exc})")
+
+            if enable_gofile:
+                try:
+                    gf_res = yield from run_upload_live(
+                        upload_to_gofile, mp4_path, gofile_token,
+                        badge=f"UPLOAD · GOFILE [EP{ep_n} {dl_qual}]",
+                        title=f"رفع الحلقة {ep_n} ({dl_qual}) على GoFile...",
+                    )
+                    if gf_res.get("download_url"):
+                        links_report.append(f"  GoFile Download: {gf_res['download_url']}")
+                        ep_dl_rows.append(f"GoFile ({dl_qual}): {gf_res['download_url']}")
+                        bulk_dl_lines.append(f"[DL] {ep_n} | GoFile | {dl_qual} | مترجم | {gf_res['download_url']}")
+                    success_uploads += 1
+                except Exception as gf_exc:
+                    failed_uploads += 1
+                    push(f"⚠️ فشل رفع EP{ep_n} على GoFile: {gf_exc}")
+                    links_report.append(f"  GoFile: ❌ فشل ({gf_exc})")
+
+            if enable_upfiles:
+                try:
+                    uf_res = yield from run_upload_live(
+                        upload_to_upfiles, mp4_path, upfiles_key,
+                        badge=f"UPLOAD · UPFILES [EP{ep_n} {dl_qual}]",
+                        title=f"رفع الحلقة {ep_n} ({dl_qual}) على UpFiles...",
+                    )
+                    if uf_res.get("download_url"):
+                        links_report.append(f"  UpFiles Download: {uf_res['download_url']}")
+                        ep_dl_rows.append(f"UpFiles ({dl_qual}): {uf_res['download_url']}")
+                        bulk_dl_lines.append(f"[DL] {ep_n} | UpFiles | {dl_qual} | مترجم | {uf_res['download_url']}")
+                    success_uploads += 1
+                except Exception as uf_exc:
+                    failed_uploads += 1
+                    push(f"⚠️ فشل رفع EP{ep_n} على UpFiles: {uf_exc}")
+                    links_report.append(f"  UpFiles: ❌ فشل ({uf_exc})")
+
+            if ep_watch_rows:
+                watch_box_lines.append(f"--- الحلقة {ep_n} [{dl_qual}] ---")
+                watch_box_lines.extend(ep_watch_rows)
+                watch_box_lines.append("")
+            if ep_dl_rows:
+                dl_box_lines.append(f"--- الحلقة {ep_n} [{dl_qual}] ---")
+                dl_box_lines.extend(ep_dl_rows)
+                dl_box_lines.append("")
 
             if enable_telegram:
                 if not tgchan:
-                    _set_state("failed")
+                    failed_uploads += 1
                     push("⚠️ موديول تيليجرام مش متاح (telegram_channel.py) — اتخطى الرفع على تيليجرام.")
                 elif not tgchan.is_ready():
-                    _set_state("failed")
+                    failed_uploads += 1
                     push("⚠️ تيليجرام مش جاهز — سجّل الدخول وأنشئ القناة من إعدادات 📡 تيليجرام. اتخطى الرفع على تيليجرام.")
                 else:
-                    # كل الجودات الجاهزة بتترفع (1080p و720p)، مش أول ملف بس
-                    try:
-                        ep_n = int(extract_episode_number(Path(mp4_path).name) or 0)
-                    except Exception:
-                        ep_n = 0
                     series_eff = (series_pick or "").strip()
                     if not series_eff or series_eff == SERIES_NEW_OPT:
                         series_eff = (series_name or "").strip()
@@ -2033,21 +2307,34 @@ def step2_approve_and_upload(
                     try:
                         tg_link = yield from run_upload_live(
                             tgchan.upload_episode, series_eff, ep_n, mp4_path,
-                            badge=f"S-PORTAL · TELEGRAM [{q_label}]", title=f"رفع نسخة {q_label} على قناة تيليجرام الخاصة...",
+                            badge=f"UPLOAD · TELEGRAM [EP{ep_n} {dl_qual}]", title=f"رفع الحلقة {ep_n} ({dl_qual}) على قناة تيليجرام...",
                         )
                         links_report.append(f"  Telegram: {tg_link}")
-                        time.sleep(tgchan.UPLOAD_GAP_SECONDS)  # فاصل هادي بين رفع نسخة والتانية
+                        success_uploads += 1
+                        time.sleep(tgchan.UPLOAD_GAP_SECONDS)
                     except Exception as tg_exc:
-                        _set_state("failed")
-                        push(f"⚠️ فشل رفع تيليجرام ({q_label}): {tg_exc} — الحلقة محفوظة محلياً ومكملين.")
+                        failed_uploads += 1
+                        push(f"⚠️ فشل رفع الحلقة {ep_n} على تيليجرام: {tg_exc} — الحلقة محفوظة محلياً ومكملين.")
+            links_report.append("")
 
+        watch_text = "\n".join(watch_box_lines).strip()
+        dl_text = "\n".join(dl_box_lines).strip()
+        bulk_text = "\n".join(bulk_watch_lines + ([""] if bulk_watch_lines and bulk_dl_lines else []) + bulk_dl_lines)
+        (Path(job_state["folder"]) / "watch_links.txt").write_text(watch_text, encoding="utf-8")
+        (Path(job_state["folder"]) / "download_links.txt").write_text(dl_text, encoding="utf-8")
         (Path(job_state["folder"]) / "links.txt").write_text("\n".join(links_report), encoding="utf-8")
-        if status_box is not None and status_box.get("state") == "pending":
-            status_box["state"] = "ok"
+        (Path(job_state["folder"]) / "animerza_bulk.txt").write_text(bulk_text, encoding="utf-8")
+        if success_uploads > 0:
+            _set_state("ok")
+        elif failed_uploads > 0:
+            _set_state("failed")
         yield (
-            render_progress_hud(100.0, "S-PORTAL · UPLOAD COMPLETE", "اكتمل رفع جميع الجودات واستخراج الروابط!", "100% Cloud Sync", job_state["folder"], mode="done"),
+            render_progress_hud(100.0, "S-PORTAL · UPLOAD COMPLETE", "اكتمل رفع السيرفرات واستخراج روابط التضمين والتحميل!", "100% Cloud Sync", job_state["folder"], mode="done"),
             "\n".join(logs[-150:]),
+            gr.update(value=watch_text, visible=True),
+            gr.update(value=dl_text, visible=True),
             gr.update(value="\n".join(links_report), visible=True),
+            gr.update(value=bulk_text, visible=True),
         )
     except Exception as exc:
         _set_state("failed")
@@ -2056,16 +2343,20 @@ def step2_approve_and_upload(
             err_hud = render_progress_hud(0.0, "S-PORTAL · ERROR", f"خطأ أثناء الرفع: {str(exc)[:100]}", "راجع السجل", "", mode="error")
         except Exception:
             err_hud = ""
+        watch_text = "\n".join(watch_box_lines).strip()
+        dl_text = "\n".join(dl_box_lines).strip()
+        bulk_text = "\n".join(bulk_watch_lines + ([""] if bulk_watch_lines and bulk_dl_lines else []) + bulk_dl_lines)
         yield (
             err_hud,
             "\n".join(logs[-150:]),
+            watch_text,
+            dl_text,
             "\n".join(links_report),
+            bulk_text,
         )
     except BaseException as exc:
         push(f"🛑 توقف مفاجئ أثناء الرفع ({type(exc).__name__}): {exc}\n{traceback.format_exc()[-800:]}\n🗂️ السجل الكامل محفوظ في: {RUN_LOG_FILE}")
         raise
-
-
 
 # ═══ أرشفة الحلقات الجاهزة (RAR/7z) ═══
 
@@ -2646,12 +2937,7 @@ def _ippo_title(n, tag, text):
 def build_ui() -> gr.Blocks:
     """Independent tab instances. Only the current step is shown in each tab."""
     cfg = load_settings()
-    if tgchan:
-        try:
-            tgchan.configure_drive(str(cfg.get("gdrive_remote", "gdrive")), str(cfg.get("gdrive_folder", "Runpod_Anime")))
-            tgchan.restore_from_drive()
-        except Exception:
-            pass
+
     css = IPPO_CSS + THEME_CSS + _CLEAR_FLOW_CSS + _IPPO_GRADIO_CSS
     kwargs = _build_blocks_kwargs()
     if "css" in kwargs:
@@ -2662,7 +2948,7 @@ def build_ui() -> gr.Blocks:
         gr.HTML("<style>" + css + "</style>")
         gr.HTML(HEADER_HTML)
         with gr.Column(elem_classes=["clear-flow"]):
-            _build_clear_flow(cfg)
+            _build_clear_flow(cfg, demo=demo)
     return demo
 
 
@@ -2680,8 +2966,8 @@ def _wizard_source_text(source, uploaded_file):
 
 
 
-def _wipe_episode_files(items, job_state):
-    """Delete only what this single-episode run created: its raw download folder and its output folder."""
+def _wipe_episode_files(items, job_state, keep_outputs: bool = False):
+    """Delete only what this single-episode run created: its raw download folder and optionally its output folder."""
     removed = []
     roots = [RAW_CACHE_ROOT.resolve(), STORAGE_ROOT.resolve()]
     cands = []
@@ -2697,7 +2983,7 @@ def _wipe_episode_files(items, job_state):
         else:
             cands.append(p)  # a file inside the raw cache
     folder = (job_state or {}).get("folder")
-    if folder:
+    if folder and not keep_outputs:
         cands.append(Path(folder))
     for p in cands:
         try:
@@ -2714,19 +3000,28 @@ def _wipe_episode_files(items, job_state):
     return removed
 
 
-def _batch_slice(selected, mapping, pos):
-    """Episodes picked in the batch tool are processed BATCH_SIZE at a time, in listing order."""
+def _clamp_batch_size(batch_size=None) -> int:
+    try:
+        return max(1, min(24, int(batch_size or BATCH_SIZE)))
+    except Exception:
+        return BATCH_SIZE
+
+
+def _batch_slice(selected, mapping, pos, batch_size=None):
+    """Episodes picked in the batch tool are processed batch_size (up to 24) at a time, in listing order."""
+    bsz = _clamp_batch_size(batch_size)
     order = {k: i for i, k in enumerate((mapping or {}).keys())}
     ordered = sorted(selected or [], key=lambda v: order.get(v, 10 ** 9))
-    return ordered[pos:pos + BATCH_SIZE], ordered
+    return ordered[pos:pos + bsz], ordered
 
 
-def _batch_total_text(n):
+def _batch_total_text(n, batch_size=None):
     n = int(n or 0)
     if not n:
         return "المختار: ٠ حلقات"
-    batches = -(-n // BATCH_SIZE)
-    return f"المختار: {n} حلقات · {batches} دفعات ({BATCH_SIZE} حلقات في الدفعة)"
+    bsz = _clamp_batch_size(batch_size)
+    batches = -(-n // bsz)
+    return f"المختار: {n} حلقات · {batches} دفعات (حتى {bsz} حلقة في الدفعة)"
 
 
 def _mirai_prefetch(items, choices):
@@ -2789,7 +3084,7 @@ def _delete_batch_subs(items, choices):
                 pass
 
 
-def _build_clear_flow(cfg):
+def _build_clear_flow(cfg, demo=None):
     manifest = gr.State([])
     choices = gr.State({})
     file_map = gr.State({})
@@ -2811,6 +3106,7 @@ def _build_clear_flow(cfg):
         list_button = gr.Button("اعرض ملفات التورنت")
         picks = gr.CheckboxGroup(label="علّم على الحلقات المطلوبة", choices=[], interactive=True, elem_classes=["episode-picker"])
         picked_count = gr.Markdown("المختار: ٠ حلقات")
+        batch_size_ctrl = gr.Slider(1, 24, value=_clamp_batch_size(cfg.get("batch_size", BATCH_SIZE)), step=1, label="عدد الحلقات في الدفعة (حتى 24 حلقة في المرة — وينفع أقل)")
         listed_source = gr.State("")
         download = gr.Button("حمّل وتحقق من الحلقات المختارة", variant="primary")
         status = gr.Markdown("الترجمة مش هتبدأ في الخطوة دي.")
@@ -2891,36 +3187,57 @@ def _build_clear_flow(cfg):
             cq = gr.Slider(18,30,value=cfg["cq"],step=1,label="جودة مرحلة الضغط الاختيارية CQ")
             concurrency = gr.Slider(1,10,value=cfg.get("concurrency",3),step=1,label="الحلقات المتزامنة")
             logo_position = gr.Dropdown([("أعلى اليمين","top-right"),("أعلى الشمال","top-left"),("أسفل اليمين","bottom-right"),("أسفل الشمال","bottom-left")],value=cfg.get("logo_position","top-right"),label="مكان اللوجو")
-            rclone_conf_box = gr.Textbox(label="كونفج rclone (Google Drive): الصق الكتلة كلها هنا", lines=6, placeholder="[gdrive]\ntype = drive\nscope = drive\ntoken = {...}")
-            rclone_btn = gr.Button("حفظ المفتاح وربط Drive")
-            rclone_status = gr.Markdown("")
-            rclone_btn.click(apply_rclone_config, [rclone_conf_box, key], [rclone_status], concurrency_limit=1)
-        gr.Markdown("**الرفع التلقائي:** بعد ما كل الجودات تخلص، النتائج بتترفع لوحدها على الوجهات المتعلمة هنا (علّم على واحد أو أكتر):")
+        gr.Markdown("**إخراج جودات إضافية تلقائياً (بعد انتهاء حرق النسخة الـ 1080p):**")
         with gr.Row():
-            tg_upload = gr.Checkbox(value=bool(tgchan and tgchan.is_ready()),label="تيليجرام (قناتك الخاصة)")
-            dood = gr.Checkbox(value=False,label="DoodStream")
-            drive = gr.Checkbox(value=False,label="Google Drive")
-        start = gr.Button("ابدأ الترجمة والحرق", variant="primary")
-        back = gr.Button("رجوع للمصدر")
-    with gr.Column(visible=False, elem_classes=["ippo-step-card","arena-card","ippo-s3"]) as processing_group:
-        gr.HTML(_ippo_title(3,"PLAN","الترجمة ← الحرق ← الضغط ← الفحص"))
-        progress = gr.HTML()
-    with gr.Column(visible=False, elem_classes=["ippo-step-card","arena-card","ippo-s4"]) as result_group:
-        gr.HTML(_ippo_title(4,"EVENT","النتائج والرفع"))
-        preview = gr.Video(label="معاينة الناتج")
-        videos = gr.Files(label="الفيديوهات الجاهزة")
-        ass = gr.File(label="ملف الترجمة المنسق")
-        en_files = gr.Files(label="ملفات الترجمة الإنجليزية")
-        with gr.Accordion("ارفع النتائج", open=True):
-            gr.Markdown("الرفع بيحصل **تلقائياً** بعد ما كل الجودات تخلص، على الوجهات اللي اخترتها في خطوة الترجمة قبل التشغيل. الزرار ده لإعادة الرفع اليدوي لو احتجت (تيليجرام بيتخطى اللي اترفع قبل كده).")
-            dood_key = gr.Textbox(value=cfg.get("dood_api_key",""),type="password",label="DoodStream API Key")
-            remote = gr.Textbox(value=cfg.get("gdrive_remote","gdrive"),label="Drive Remote")
-            folder = gr.Textbox(value=cfg.get("gdrive_folder","Runpod_Anime"),label="فولدر Drive")
-            upload_button = gr.Button("ارفع النتائج المختارة")
-            links = gr.Textbox(label="روابط الرفع",lines=4)
-        with gr.Accordion("📡 إعداد تيليجرام (مرة واحدة)", open=False):
+            extra_720p = gr.Checkbox(value=bool(cfg.get("extra_720p", True)), label="🎞️ استخراج جودة 720p بعد الحرق")
+            extra_480p = gr.Checkbox(value=bool(cfg.get("extra_480p", True)), label="📱 استخراج جودة 480p بعد الحرق")
+        gr.Markdown("**الرفع التلقائي على السيرفرات:** علّم على السيرفرات اللي عايز ترفع عليها وتستخرج روابط التضمين والتحميل تلقائياً بعد الحرق:")
+        with gr.Row():
+            dood = gr.Checkbox(value=False, label="Dood / Playmogo")
+            mp4upload = gr.Checkbox(value=False, label="Mp4upload")
+            uqload = gr.Checkbox(value=False, label="Uqload")
+            streamwish = gr.Checkbox(value=False, label="Streamwish")
+        with gr.Row():
+            filemoon = gr.Checkbox(value=False, label="Filemoon")
+            pixeldrain = gr.Checkbox(value=False, label="Pixeldrain (مباشر)")
+            gofile = gr.Checkbox(value=False, label="GoFile (تحميل)")
+            upfiles = gr.Checkbox(value=False, label="UpFiles (تحميل + ربح)")
+            tg_upload = gr.Checkbox(value=bool(tgchan and tgchan.is_ready()), label="تيليجرام (قناتك الخاصة)")
+        with gr.Accordion("🔑 مفاتيح السيرفرات + استدعاء من Cloudflare Worker", open=False):
+            gr.Markdown("**استدعاء المفاتيح من Cloudflare Worker (باسم مستخدم وكلمة سر):** أدخل رابط الـ Worker واليوزر والباسورد مرة واحدة لاستدعاء كل مفاتيحك على أي بود جديد.")
+            with gr.Row():
+                cf_vault_url = gr.Textbox(value=cfg.get("cf_vault_url","https://animerza.marway831.workers.dev"), label="رابط Cloudflare Worker", placeholder="https://animerza.marway831.workers.dev")
+                cf_vault_user = gr.Textbox(value=cfg.get("cf_vault_user",""), label="اسم المستخدم (Cloudflare Vault)")
+                cf_vault_pass = gr.Textbox(value=cfg.get("cf_vault_pass",""), type="password", label="كلمة السر (Cloudflare Vault)")
+            with gr.Row():
+                cf_pull_btn = gr.Button("☁️ استدعاء كل المفاتيح من Cloudflare", variant="primary")
+                cf_push_btn = gr.Button("⬆️ حفظ ورفع المفاتيح على Cloudflare", variant="secondary")
+            gr.Markdown("---")
+            with gr.Row():
+                dood_key = gr.Textbox(value=cfg.get("dood_api_key",""), type="password", label="DoodStream API Key")
+                dood_mirror = gr.Textbox(value=cfg.get("dood_mirror","https://playmogo.com"), label="دومين Dood البديل (مصر)")
+                mp4_key = gr.Textbox(value=cfg.get("mp4upload_api_key",""), type="password", label="Mp4upload API Key")
+            with gr.Row():
+                uq_key = gr.Textbox(value=cfg.get("uqload_api_key",""), type="password", label="Uqload API Key")
+                uq_domain = gr.Textbox(value=cfg.get("uqload_domain","https://uqload.cx"), label="دومين Uqload")
+                sw_key = gr.Textbox(value=cfg.get("streamwish_api_key",""), type="password", label="Streamwish API Key")
+            with gr.Row():
+                fm_key = gr.Textbox(value=cfg.get("filemoon_api_key",""), type="password", label="Filemoon API Key")
+                px_key = gr.Textbox(value=cfg.get("pixeldrain_api_key",""), type="password", label="Pixeldrain API Key (اختياري)")
+                gf_token = gr.Textbox(value=cfg.get("gofile_api_token",""), type="password", label="GoFile API Token (اختياري)")
+                upfiles_key = gr.Textbox(value=cfg.get("upfiles_api_key",""), type="password", label="UpFiles API Key (للربح)")
+            with gr.Row():
+                save_keys_btn = gr.Button("💾 حفظ كل المفاتيح والدومينات", variant="primary")
+                recall_keys_btn = gr.Button("🔄 استدعاء المفاتيح المحفوظة الآن", variant="secondary")
+                export_keys_btn = gr.Button("📤 تصدير ملف + متغيرات RunPod", variant="secondary")
+            save_keys_status = gr.Markdown("")
+            with gr.Row():
+                import_secrets_up = gr.File(label="📥 استيراد ملف subber_secrets.json (لو بود جديد)", type="filepath", file_types=[".json"])
+                export_secrets_out = gr.File(label="تحميل subber_secrets.json", visible=False)
+            export_env_box = gr.Textbox(label="متغيرات RunPod Environment (انسخها في Template البود عشان أي بود جديد يستدعي المفاتيح لوحده)", lines=4, visible=False)
+        with gr.Accordion("📡 إعداد تيليجرام (مرة واحدة قبل البدء)", open=False):
             _tg0 = tgchan.get_ui_state() if tgchan else {"api_id": "", "api_hash": "", "phone": "", "channel_title": "", "enabled": False, "status_text": "❌ موديول تيليجرام مش متاح (telegram_channel.py أو telethon ناقصة)"}
-            gr.Markdown("الرفع على قناة تيليجرام **خاصة بيك أنت بس**. الإعداد مرة واحدة: اكتب البيانات ← ابعت الكود ← سجّل الدخول ← أنشئ القناة. الجلسة بتتحفظ على Drive فمش هتسجل تاني حتى بعد ريستارت البود. الأرقام بتتجاب من my.telegram.org ← API development tools.")
+            gr.Markdown("الرفع على قناة تيليجرام **خاصة بيك أنت بس**. الإعداد مرة واحدة: اكتب البيانات ← ابعت الكود ← سجّل الدخول ← أنشئ القناة. الجلسة بتتحفظ محلياً في `/workspace`. الأرقام بتتجاب من my.telegram.org ← API development tools.")
             with gr.Row():
                 tg_api_id = gr.Textbox(value=_tg0["api_id"], label="API ID (من my.telegram.org)")
                 tg_api_hash = gr.Textbox(value=_tg0["api_hash"], label="API Hash", type="password")
@@ -2934,11 +3251,55 @@ def _build_clear_flow(cfg):
                 tg_channel_title = gr.Textbox(value=_tg0["channel_title"], label="اسم القناة الخاصة")
                 tg_setup_btn = gr.Button("📺 إنشاء / فحص القناة", variant="secondary")
             tg_status = gr.Textbox(value=_tg0["status_text"], label="حالة تيليجرام", lines=4, interactive=False)
+        start = gr.Button("ابدأ الترجمة والحرق والرفع", variant="primary")
+        back = gr.Button("رجوع للمصدر")
+    with gr.Column(visible=False, elem_classes=["ippo-step-card","arena-card","ippo-s3"]) as processing_group:
+        gr.HTML(_ippo_title(3,"PLAN","الترجمة ← الحرق ← الضغط ← الفحص"))
+        progress = gr.HTML()
+    with gr.Column(visible=False, elem_classes=["ippo-step-card","arena-card","ippo-s4"]) as result_group:
+        gr.HTML(_ippo_title(4,"EVENT","النتائج وروابط السيرفرات"))
+        preview = gr.Video(label="معاينة الناتج")
+        videos = gr.Files(label="الفيديوهات الجاهزة")
+        ass = gr.File(label="ملف الترجمة المنسق")
+        en_files = gr.Files(label="ملفات الترجمة الإنجليزية")
+        with gr.Accordion("روابط السيرفرات + إعادة الرفع اليدوي", open=True):
+            gr.Markdown("الرفع بيحصل **تلقائياً** بعد الحرق. لو حابب تضيف سيرفر زيادة أو تعيد الرفع بعد ما خلص، علّم عليه واضغط الزرار:")
+            with gr.Row():
+                m_dood = gr.Checkbox(value=False, label="Dood / Playmogo")
+                m_mp4upload = gr.Checkbox(value=False, label="Mp4upload")
+                m_uqload = gr.Checkbox(value=False, label="Uqload")
+                m_streamwish = gr.Checkbox(value=False, label="Streamwish")
+            with gr.Row():
+                m_filemoon = gr.Checkbox(value=False, label="Filemoon")
+                m_pixeldrain = gr.Checkbox(value=False, label="Pixeldrain")
+                m_gofile = gr.Checkbox(value=False, label="GoFile")
+                m_upfiles = gr.Checkbox(value=False, label="UpFiles (ربح)")
+                m_tg_upload = gr.Checkbox(value=bool(tgchan and tgchan.is_ready()), label="تيليجرام")
+            upload_button = gr.Button("🚀 ارفع على السيرفرات المختارة الآن", variant="primary")
+            with gr.Row():
+                watch_links_box = gr.Textbox(label="📺 روابط المشاهدة / التضمين تحت بعض", lines=8)
+                dl_links_box = gr.Textbox(label="⬇️ روابط التحميل تحت بعض", lines=8)
+            animerza_bulk_box = gr.Textbox(label="📋 كتلة الإدخال الجماعي لموقع Animerza (انسخها والصقها في مدير الحلقات ← إدخال جماعي)", lines=7)
+            links = gr.Textbox(label="التقرير التفصيلي الكامل", lines=5)
+        with gr.Accordion("🏁 إنهاء الموسم: ضغط 3 ملفات ZIP (1080p / 720p / 480p) ورفعهم", open=False):
+            gr.Markdown(
+                "لما الموسم كله يخلص، اضغط الزرار ده عشان يجمع الحلقات في **3 ملفات ZIP منفصلة** (`1080p` و`720p` و`480p`) ويرفعهم. "
+                "*(لو الموسم طويل أكتر من 24 حلقة، علّم على خيار الاحتفاظ بالحلقات تحت قبل ما تضغط الدفعة التالية)*."
+            )
+            with gr.Row():
+                sz_upfiles = gr.Checkbox(value=True, label="💰 UpFiles (رفع الـ 3 ملفات ZIP للربح)")
+                sz_gofile = gr.Checkbox(value=True, label="GoFile (رفع الـ 3 ملفات ZIP)")
+                sz_pixeldrain = gr.Checkbox(value=False, label="Pixeldrain (رفع الـ 3 ملفات ZIP)")
+                sz_wipe_after = gr.Checkbox(value=False, label="🧹 امسح الحلقات بعد إنشاء الـ ZIP (سيب ملفات الـ ZIP)")
+            season_finish_btn = gr.Button("🏁 الموسم خلص: اضغط 3 ملفات ZIP (1080p / 720p / 480p) وارفع", variant="primary")
+            season_zip_files = gr.Files(label="ملفات الـ ZIP الناتجة للموسم (1080p / 720p / 480p)")
+            season_zip_links = gr.Textbox(label="⬇️ روابط الـ 3 ملفات ZIP للموسم", lines=5)
         with gr.Group(visible=False, elem_classes=["ippo-confirm"]) as wipe_confirm:
             wipe_msg = gr.Markdown("")
             with gr.Row():
                 wipe_yes = gr.Button("أيوة، امسح نهائياً", variant="stop", elem_classes=["ippo-wipe"])
                 wipe_no = gr.Button("إلغاء", variant="secondary")
+        keep_for_season_zip = gr.Checkbox(value=False, label="📦 احتفظ بالحلقات الجاهزة مؤقتاً لتجميع الـ 3 ملفات ZIP للموسم (عند الضغط على الدفعة التالية)")
         again = gr.Button("امسح الدفعة وابدأ الدفعة التالية", variant="stop", interactive=False, elem_classes=["ippo-wipe"])
     with gr.Accordion("تفاصيل السجل عند الحاجة", open=False):
         logs = gr.Textbox(label="السجل",lines=10)
@@ -2946,25 +3307,26 @@ def _build_clear_flow(cfg):
     hidden_raw = gr.State(None)
     hidden_archive = gr.State(None)
     hidden_archive_text = gr.State(None)
-    def download_source(src, link1080, link720, selected, mapping, anime, file_value, selected_series, pos=0):
+    def download_source(src, link1080, link720, selected, mapping, anime, file_value, selected_series, pos=0, bsz=BATCH_SIZE):
         anime = anime if selected_series == SERIES_NEW_OPT else selected_series
+        bsz_n = _clamp_batch_size(bsz)
         try:
             resolved = _wizard_source_text(src, file_value)
         except ValueError as exc:
             yield [], {}, gr.update(interactive=False), "❌ " + str(exc), gr.update(interactive=True)
             return
-        part, ordered = _batch_slice(selected, mapping, int(pos or 0))
-        total_batches = max(1, -(-len(ordered) // BATCH_SIZE))
+        part, ordered = _batch_slice(selected, mapping, int(pos or 0), bsz_n)
+        total_batches = max(1, -(-len(ordered) // bsz_n))
         if ordered and not part:
             yield [], {}, gr.update(interactive=False), "✅ مفيش دفعات تانية. كل الحلقات المختارة خلصت.", gr.update(interactive=True)
             return
         for values in step_download_wizard(resolved,part if ordered else selected,mapping,anime,SERIES_NEW_OPT):
             values = list(values)
             if ordered and values[0] and isinstance(values[3], str) and values[3].startswith("✓"):
-                values[3] = f"✓ الدفعة {int(pos or 0)//BATCH_SIZE + 1} من {total_batches}: " + values[3][1:].strip()
+                values[3] = f"✓ الدفعة {int(pos or 0)//bsz_n + 1} من {total_batches}: " + values[3][1:].strip()
             yield tuple(values)
-    download.click(download_source,[source,link_1080,link_720,picks,file_map,series,local_file,series_picker,batch_pos],[manifest,choices,next_button,status,download])
-    def refresh_listing(src, uploaded, selected, previous_source):
+    download.click(download_source,[source,link_1080,link_720,picks,file_map,series,local_file,series_picker,batch_pos,batch_size_ctrl],[manifest,choices,next_button,status,download])
+    def refresh_listing(src, uploaded, selected, previous_source, bsz):
         try:
             src = _wizard_source_text(src, uploaded)
         except ValueError as exc:
@@ -2974,9 +3336,11 @@ def _build_clear_flow(cfg):
         kept = [value for value in (selected or []) if value in valid] if src == previous_source else []
         update["value"] = kept
         update["interactive"] = True
-        return update, mapping, note, src, _batch_total_text(len(kept))
-    list_button.click(refresh_listing,[source,local_file,picks,listed_source],[picks,file_map,status,listed_source,picked_count])
-    picks.change(lambda selected: _batch_total_text(len(selected or [])),[picks],[picked_count],queue=False)
+        return update, mapping, note, src, _batch_total_text(len(kept), bsz)
+    list_button.click(refresh_listing,[source,local_file,picks,listed_source,batch_size_ctrl],[picks,file_map,status,listed_source,picked_count])
+    picks.change(lambda selected, bsz: _batch_total_text(len(selected or []), bsz),[picks, batch_size_ctrl],[picked_count],queue=False)
+    batch_size_ctrl.change(save_batch_size_pref, [batch_size_ctrl], [], queue=False)
+    batch_size_ctrl.change(lambda selected, bsz: _batch_total_text(len(selected or []), bsz), [picks, batch_size_ctrl], [picked_count], queue=False)
     picks.change(lambda: 0,outputs=[batch_pos],queue=False)
     source.change(lambda: 0,outputs=[batch_pos],queue=False)
     def clear_listing():
@@ -2999,16 +3363,18 @@ def _build_clear_flow(cfg):
     series.change(invalidate,outputs=[manifest,choices,next_button],queue=False)
     picks.change(invalidate,outputs=[manifest,choices,next_button])
     local_file.change(invalidate,outputs=[manifest,choices,next_button])
-    def run(items, selection, anime, provider_v, key_v, model_v, base_v, codec_v, cq_v, count_v, logo_v, selected_series):
+    def run(items, selection, anime, provider_v, key_v, model_v, base_v, codec_v, cq_v, count_v, logo_v, selected_series, q720_v, q480_v):
         anime = anime if selected_series == SERIES_NEW_OPT else selected_series
         if not items:
             raise gr.Error("حمّل الملفات الأول.")
+        key_v = (key_v or "").strip() or load_settings().get("api_key", "")
         source_paths = "\n".join(item["path"] for item in items)
+        ext_quals = tuple(q for q, on in ((720, bool(q720_v)), (480, bool(q480_v))) if on)
         args = [source_paths,anime,SERIES_NEW_OPT,"bleach_style",cfg.get("wrap_mode","sequential"),cfg.get("soften_exclaim",True),
                 "Auto (سحب ترجمة MKV إن وجدت، وإلا Whisper)","large-v3",provider_v,key_v,model_v,base_v,
                 codec_v,cq_v,cfg.get("preset","p6"),cfg.get("x265_preset","slow"),"copy",
                 cfg.get("credit_translator",""),cfg.get("credit_typesetter",""),cfg.get("credit_encoder",""),False,
-                logo_v,cfg.get("logo_opacity",0.47),cfg.get("logo_scale",0.115),[],{},False,count_v,"grid","",items,selection]
+                logo_v,cfg.get("logo_opacity",0.47),cfg.get("logo_scale",0.115),[],{},False,count_v,"grid","",items,selection,ext_quals]
         completed = False
         last_job = {}
         for result in step_batch_process(*args):
@@ -3022,70 +3388,254 @@ def _build_clear_flow(cfg):
                    gr.update(visible=failed),gr.update(visible=not failed and not complete),gr.update(visible=complete))
         if completed:
             _delete_batch_subs(items, selection)
-    def auto_upload(job_state, tg_v, dood_v, dood_key_v, drive_v, remote_v, folder_v, anime, pick):
-        # رفع تلقائي بعد ما المعالجة تخلص — بس لو فيه نتائج ووجهة متعلمة من خطوة الترجمة
+    key_inputs = [dood_key, dood_mirror, mp4_key, uq_key, uq_domain, sw_key, fm_key, px_key, gf_token, key, upfiles_key]
+    cf_inputs = [cf_vault_url, cf_vault_user, cf_vault_pass]
+    recall_outputs = key_inputs + cf_inputs + [save_keys_status]
+    save_keys_btn.click(save_upload_keys, key_inputs, [save_keys_status], queue=False)
+    cf_pull_btn.click(cf_vault_pull, cf_inputs, recall_outputs, queue=False)
+    cf_push_btn.click(cf_vault_push, cf_inputs + key_inputs, [save_keys_status], queue=False)
+    recall_keys_btn.click(recall_all_keys, [], recall_outputs, queue=False)
+    import_secrets_up.change(import_secrets_json, [import_secrets_up], recall_outputs, queue=False)
+    export_keys_btn.click(export_secrets_package, key_inputs, [export_secrets_out, export_env_box, save_keys_status], queue=False)
+    if demo is not None:
+        demo.load(recall_all_keys, [], recall_outputs, queue=False)
+    upload_args = [
+        job,
+        dood, dood_key, dood_mirror,
+        mp4upload, mp4_key,
+        uqload, uq_key, uq_domain,
+        streamwish, sw_key,
+        filemoon, fm_key,
+        pixeldrain, px_key,
+        gofile, gf_token,
+        upfiles, upfiles_key,
+        tg_upload, series, series_picker,
+    ]
+    manual_upload_args = [
+        job,
+        m_dood, dood_key, dood_mirror,
+        m_mp4upload, mp4_key,
+        m_uqload, uq_key, uq_domain,
+        m_streamwish, sw_key,
+        m_filemoon, fm_key,
+        m_pixeldrain, px_key,
+        m_gofile, gf_token,
+        m_upfiles, upfiles_key,
+        m_tg_upload, series, series_picker,
+    ]
+    def auto_upload(
+        job_state,
+        d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
+        uf_on, uf_key, tg_v, anime, pick,
+    ):
         if not job_state or not job_state.get("files"):
-            yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), "failed"
+            yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), "failed"
             return
-        if not (tg_v or dood_v or drive_v):
-            yield gr.skip(), gr.skip(), "ℹ️ مفيش وجهة رفع متعلمة — النتائج محفوظة محلياً. تقدر ترفعها يدوياً من قسم «ارفع النتائج».", gr.skip(), "none"
+        if not any((d_on, m_on, u_on, s_on, f_on, p_on, g_on, uf_on, tg_v)):
+            yield gr.skip(), gr.skip(), "", "", "ℹ️ مفيش وجهة رفع متعلمة — النتائج محفوظة محلياً. تقدر ترفعها يدوياً من قسم «روابط السيرفرات».", "", gr.skip(), "none"
             return
-        yield gr.skip(), gr.skip(), gr.skip(), gr.update(visible=True), "pending"
+        yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.update(visible=True), "pending"
         box = {}
         try:
-            for hud, log_txt, links_txt in step2_approve_and_upload(job_state, dood_v, dood_key_v, drive_v, remote_v, folder_v, tg_v, anime, pick, status_box=box):
-                yield hud, log_txt, links_txt, gr.skip(), gr.skip()
+            for hud, log_txt, watch_txt, dl_txt, links_txt, bulk_txt in step2_approve_and_upload(
+                job_state,
+                d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
+                tg_v, anime, pick, status_box=box, enable_upfiles=uf_on, upfiles_key=uf_key,
+            ):
+                yield hud, log_txt, watch_txt, dl_txt, links_txt, bulk_txt, gr.skip(), gr.skip()
         finally:
             pass
-        yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), box.get("state", "failed") if box.get("state") != "pending" else "failed"
-    def manual_upload(job_state, dood_v, dood_key_v, drive_v, remote_v, folder_v, tg_v, anime, pick):
+        yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), box.get("state", "failed") if box.get("state") != "pending" else "failed"
+    def manual_upload(
+        job_state,
+        d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
+        uf_on, uf_key, tg_v, anime, pick,
+    ):
         box = {}
-        for hud, log_txt, links_txt in step2_approve_and_upload(job_state, dood_v, dood_key_v, drive_v, remote_v, folder_v, tg_v, anime, pick, status_box=box):
-            yield hud, log_txt, links_txt, gr.skip()
-        yield gr.skip(), gr.skip(), gr.skip(), box.get("state", "failed") if box.get("state") != "pending" else "failed"
-    start_event = start.click(run,[manifest,choices,series,provider,key,model,base,codec,cq,concurrency,logo_position,series_picker],
+        for hud, log_txt, watch_txt, dl_txt, links_txt, bulk_txt in step2_approve_and_upload(
+            job_state,
+            d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
+            tg_v, anime, pick, status_box=box, enable_upfiles=uf_on, upfiles_key=uf_key,
+        ):
+            yield hud, log_txt, watch_txt, dl_txt, links_txt, bulk_txt, gr.skip()
+        yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), box.get("state", "failed") if box.get("state") != "pending" else "failed"
+    extra_720p.change(save_extra_qualities_pref, [extra_720p, extra_480p], [], queue=False)
+    extra_480p.change(save_extra_qualities_pref, [extra_720p, extra_480p], [], queue=False)
+    start_event = start.click(run,[manifest,choices,series,provider,key,model,base,codec,cq,concurrency,logo_position,series_picker,extra_720p,extra_480p],
                 [progress,logs,preview,videos,ass,job,en_files,subtitle_group,processing_group,result_group])
-    upload_event = start_event.then(auto_upload,[job,tg_upload,dood,dood_key,drive,remote,folder,series,series_picker],[progress,logs,links,processing_group,upload_status])
+    upload_event = start_event.then(auto_upload, upload_args, [progress, logs, watch_links_box, dl_links_box, links, animerza_bulk_box, processing_group, upload_status])
     if tgchan:
         tg_send_code_btn.click(fn=tgchan.ui_send_code, inputs=[tg_api_id, tg_api_hash, tg_phone], outputs=[tg_status])
         tg_login_btn.click(fn=tgchan.ui_complete_login, inputs=[tg_code, tg_password], outputs=[tg_status])
         tg_setup_btn.click(fn=tgchan.ui_ensure_channel, inputs=[tg_channel_title], outputs=[tg_status])
         tg_setup_btn.click(fn=lambda: gr.update(value=bool(tgchan.is_ready())), outputs=[tg_upload], queue=False)
+    step2_cbs = [dood, mp4upload, uqload, streamwish, filemoon, pixeldrain, gofile, upfiles, tg_upload]
+    step4_cbs = [m_dood, m_mp4upload, m_uqload, m_streamwish, m_filemoon, m_pixeldrain, m_gofile, m_upfiles, m_tg_upload]
+    start.click(lambda *vals: tuple(vals), step2_cbs, step4_cbs, queue=False)
     upload_button.click(lambda: gr.update(visible=True),outputs=[processing_group],queue=False)
-    upload_event2 = upload_button.click(manual_upload,[job,dood,dood_key,drive,remote,folder,tg_upload,series,series_picker],[progress,logs,links,upload_status])
-    batch_outputs = [manifest, choices, job, upload_status, progress, logs, preview, videos, ass, en_files, links, again,
+    upload_event2 = upload_button.click(manual_upload, manual_upload_args, [progress, logs, watch_links_box, dl_links_box, links, animerza_bulk_box, upload_status])
+    batch_outputs = [manifest, choices, job, upload_status, progress, logs, preview, videos, ass, en_files, watch_links_box, dl_links_box, links, animerza_bulk_box, again,
                      source_group, subtitle_group, processing_group, result_group, wipe_confirm, status, next_button, download,
                      batch_pos, batch_go, mirai_note, start]
-    def _batch_reset(items, job_state, pos, selected):
-        _wipe_episode_files(items, job_state)
-        new_pos = int(pos or 0) + BATCH_SIZE
+    def finish_season_zips(job_state, anime, selected_series, use_uf, use_gf, use_px, uf_k, gf_tok, px_k, wipe_eps):
+        anime_eff = (anime if selected_series == SERIES_NEW_OPT else selected_series) or ""
+        s_dot = dotted_core(anime_eff)
+        cur_folder = (job_state or {}).get("folder") or ""
+        if not s_dot and cur_folder:
+            s_dot = Path(cur_folder).name.split(".EP")[0]
+        if not s_dot:
+            s_dot = "Anime"
+        search_dirs: List[str] = []
+        if cur_folder and Path(cur_folder).is_dir():
+            search_dirs.append(cur_folder)
+        if STORAGE_ROOT.is_dir():
+            for child in STORAGE_ROOT.iterdir():
+                if child.is_dir() and child.name.startswith(s_dot) and str(child) not in search_dirs:
+                    search_dirs.append(str(child))
+        if not search_dirs:
+            yield render_progress_hud(0.0, "SEASON ZIP · ERROR", "مفيش مجلد حلقات جاهز للضغط.", "—", "—", mode="error"), "", [], "", gr.skip()
+            return
+
+        out_dir = str(STORAGE_ROOT / "_season_zips" / _safe_name(s_dot))
+        logs_z: List[str] = []
+
+        def _zlog(m: str) -> None:
+            line = f"[{time.strftime('%H:%M:%S')}] {m}"
+            logs_z.append(line)
+            _append_disk_log(line)
+
+        def _run_z_task(fn, *f_args, badge: str, title: str, mode: str, cur_zips, cur_links):
+            q_ev: queue.Queue = queue.Queue()
+            box_r: Dict[str, Any] = {}
+
+            def _wrk() -> None:
+                try:
+                    box_r["val"] = fn(
+                        *f_args,
+                        log_cb=lambda m: q_ev.put(("log", str(m))),
+                        progress_cb=lambda p, met, det: q_ev.put(("prog", (p, met, det))),
+                    )
+                except BaseException as exc:
+                    box_r["err"] = exc
+
+            th = threading.Thread(target=_wrk, daemon=True)
+            th.start()
+            pct_v, met_v, det_v = 1.0, title, ""
+            last_t = 0.0
+            while th.is_alive() or not q_ev.empty():
+                dirty = False
+                while not q_ev.empty():
+                    k, p = q_ev.get_nowait()
+                    dirty = True
+                    if k == "prog":
+                        pct_v, met_v, det_v = p
+                    else:
+                        _zlog(str(p))
+                now_t = time.monotonic()
+                if dirty and (now_t - last_t >= 0.35 or not th.is_alive()):
+                    last_t = now_t
+                    yield render_progress_hud(pct_v, badge, title, str(met_v), str(det_v), mode=mode), "\n".join(logs_z[-120:]), cur_zips, cur_links, gr.skip()
+                time.sleep(0.2)
+            th.join()
+            if "err" in box_r:
+                raise box_r["err"]
+            return box_r.get("val")
+
+        yield render_progress_hud(1.0, "SEASON ZIP · PACKING", "جاري تجميع وضغط 3 ملفات ZIP (1080p / 720p / 480p)...", s_dot, "—", mode="cyan"), "\n".join(logs_z[-120:]), [], "", gr.update(visible=True)
+        try:
+            zips_map: Dict[str, str] = yield from _run_z_task(
+                make_season_quality_zips,
+                s_dot, search_dirs, out_dir,
+                badge="SEASON ZIP · PACKING",
+                title="ضغط 3 ملفات ZIP للموسم (1080p / 720p / 480p)...",
+                mode="cyan",
+                cur_zips=[],
+                cur_links="",
+            )
+        except Exception as exc:
+            yield render_progress_hud(0.0, "SEASON ZIP · ERROR", str(exc)[:120], "—", "—", mode="error"), "\n".join(logs_z[-120:]), [], "", gr.skip()
+            return
+
+        zip_paths = list((zips_map or {}).values())
+        link_lines: List[str] = []
+
+        _cfg = load_settings()
+        uf_k_eff = (uf_k or "").strip() or _cfg.get("upfiles_api_key", "")
+        gf_t = (gf_tok or "").strip() or _cfg.get("gofile_api_token", "")
+        px_k_eff = (px_k or "").strip() or _cfg.get("pixeldrain_api_key", "")
+
+        upload_targets = [
+            ("UpFiles", use_uf, upload_to_upfiles, uf_k_eff),
+            ("GoFile", use_gf, upload_to_gofile, gf_t),
+            ("Pixeldrain", use_px, upload_to_pixeldrain, px_k_eff),
+        ]
+        for q_tag, zp in zips_map.items():
+            link_lines.append(f"=== حزمة الموسم الكامل [{q_tag}] ({Path(zp).name}) ===")
+            for h_name, h_on, h_fn, h_tok in upload_targets:
+                if not h_on:
+                    continue
+                try:
+                    res_u = yield from _run_z_task(
+                        h_fn, zp, h_tok,
+                        badge=f"ZIP UPLOAD · {h_name.upper()} [{q_tag}]",
+                        title=f"جاري رفع ZIP {q_tag} على {h_name}...",
+                        mode="violet",
+                        cur_zips=zip_paths,
+                        cur_links="\n".join(link_lines),
+                    )
+                    if isinstance(res_u, dict) and res_u.get("download_url"):
+                        link_lines.append(f"{h_name} ({q_tag} ZIP): {res_u['download_url']}")
+                except Exception as exc:
+                    _zlog(f"⚠️ فشل رفع {q_tag} ZIP على {h_name}: {exc}")
+                    link_lines.append(f"{h_name} ({q_tag} ZIP): ❌ فشل ({exc})")
+            link_lines.append("")
+
+        if wipe_eps:
+            for d_del in search_dirs:
+                try:
+                    shutil.rmtree(d_del, ignore_errors=True)
+                    _zlog(f"🧹 تم مسح مجلد الحلقات: {d_del}")
+                except Exception:
+                    pass
+
+        yield render_progress_hud(100.0, "SEASON ZIP · DONE ✓", f"اكتمل تجهيز ورفع {len(zip_paths)} ملف ZIP للموسم!", s_dot, ", ".join(zips_map.keys()), mode="done"), "\n".join(logs_z[-120:]), zip_paths, "\n".join(link_lines).strip(), gr.skip()
+
+    season_finish_btn.click(
+        finish_season_zips,
+        [job, series, series_picker, sz_upfiles, sz_gofile, sz_pixeldrain, upfiles_key, gf_token, px_key, sz_wipe_after],
+        [progress, logs, season_zip_files, season_zip_links, processing_group],
+    )
+    def _batch_reset(items, job_state, pos, selected, bsz=BATCH_SIZE, keep_for_zip=False):
+        _wipe_episode_files(items, job_state, keep_outputs=bool(keep_for_zip))
+        bsz_n = _clamp_batch_size(bsz)
+        new_pos = int(pos or 0) + bsz_n
         total = len(selected or [])
         more = new_pos < total
         if more:
-            msg = f"جاهز للدفعة {new_pos//BATCH_SIZE + 1} من {-(-total // BATCH_SIZE)}. بيحمّلها دلوقتي."
+            msg = f"جاهز للدفعة {new_pos//bsz_n + 1} من {-(-total // bsz_n)}. بيحمّلها دلوقتي."
         else:
-            msg = "✅ كل الدفعات خلصت. الحلقات اتمسحت من البود."
+            msg = "✅ كل الدفعات خلصت." + (" الحلقات محفوظة للـ ZIP." if keep_for_zip else " الحلقات اتمسحت من البود.")
             new_pos = 0
-        return ([], {}, {}, "", "", "", None, None, None, None, "", gr.update(interactive=False),
+        return ([], {}, {}, "", "", "", None, None, None, None, "", "", "", "", gr.update(interactive=False),
                 gr.update(visible=True), gr.update(visible=False), gr.update(visible=False), gr.update(visible=False),
                 gr.update(visible=False), msg, gr.update(interactive=False), gr.update(interactive=more is False),
                 new_pos, "go" if more else "stop", "", gr.update(interactive=True))
-    def request_wipe_batch(items, job_state, state, pos, selected):
-        if state == "ok":
-            return _batch_reset(items, job_state, pos, selected)
+    def request_wipe_batch(items, job_state, state, pos, selected, bsz=BATCH_SIZE, keep_for_zip=False):
+        if state == "ok" or keep_for_zip:
+            return _batch_reset(items, job_state, pos, selected, bsz, keep_for_zip)
         skip = [gr.skip()] * len(batch_outputs)
         skip[batch_outputs.index(wipe_confirm)] = gr.update(visible=True)
         return tuple(skip)
-    def chain_download(flag, src, l1, l2, selected, mapping, anime, file_value, selected_series, pos):
+    def chain_download(flag, src, l1, l2, selected, mapping, anime, file_value, selected_series, pos, bsz):
         if flag != "go":
             yield (gr.skip(),) * 5
             return
-        yield from download_source(src, l1, l2, selected, mapping, anime, file_value, selected_series, pos)
-    chain_inputs = [batch_go, source, link_1080, link_720, picks, file_map, series, local_file, series_picker, batch_pos]
+        yield from download_source(src, l1, l2, selected, mapping, anime, file_value, selected_series, pos, bsz)
+    chain_inputs = [batch_go, source, link_1080, link_720, picks, file_map, series, local_file, series_picker, batch_pos, batch_size_ctrl]
     chain_outputs = [manifest, choices, next_button, status, download]
-    again.click(request_wipe_batch, [manifest, job, upload_status, batch_pos, picks], batch_outputs).then(chain_download, chain_inputs, chain_outputs)
+    again.click(request_wipe_batch, [manifest, job, upload_status, batch_pos, picks, batch_size_ctrl, keep_for_season_zip], batch_outputs).then(chain_download, chain_inputs, chain_outputs)
     again.click(lambda s: ("**ما اترفعتش أي حاجة.** الملفات المحلية هي النسخة الوحيدة. لو مسحت دلوقتي هتضيع نهائياً." if s == "none" else "**الرفع فشل أو ما خلصش.** الملفات المحلية ممكن تكون النسخة الوحيدة. لو مسحت دلوقتي هتضيع نهائياً."), [upload_status], [wipe_msg], queue=False)
-    wipe_yes.click(_batch_reset, [manifest, job, batch_pos, picks], batch_outputs).then(chain_download, chain_inputs, chain_outputs)
+    wipe_yes.click(_batch_reset, [manifest, job, batch_pos, picks, batch_size_ctrl, keep_for_season_zip], batch_outputs).then(chain_download, chain_inputs, chain_outputs)
     wipe_no.click(lambda: gr.update(visible=False), outputs=[wipe_confirm], queue=False)
     start.click(lambda: (gr.update(interactive=False), gr.update(visible=False)), outputs=[again, wipe_confirm], queue=False)
     upload_event.then(lambda: gr.update(interactive=True), outputs=[again], queue=False)

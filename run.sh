@@ -1,6 +1,27 @@
 #!/usr/bin/env bash
 # Start the batch tool on port 7860 (stops an older copy of itself first).
 cd "$(dirname "$0")"
+
+FORCE_KEYS=0
+SKIP_KEYS=0
+for arg in "$@"; do
+  case "$arg" in
+    --keys|--vault) FORCE_KEYS=1 ;;
+    --no-vault) SKIP_KEYS=1 ;;
+  esac
+done
+
+# سحب المفاتيح تلقائياً من Cloudflare Worker لو مش محفوظة لسه (أو لو اتمرّر --keys)
+if [ "$SKIP_KEYS" -eq 0 ] && [ -f "$PWD/vault_cli.py" ]; then
+  if [ "$FORCE_KEYS" -eq 1 ] || ! python3 "$PWD/vault_cli.py" --check >/dev/null 2>&1; then
+    if [ -n "${CF_VAULT_USER:-}" ] && [ -n "${CF_VAULT_PASS:-}" ]; then
+      python3 "$PWD/vault_cli.py" --pull || true
+    elif [ -t 0 ]; then
+      python3 "$PWD/vault_cli.py" --pull --allow-skip || true
+    fi
+  fi
+fi
+
 pkill -f "python3 $PWD/app.py" 2>/dev/null || true
 sleep 1
 # باسورد الواجهة: بيتعمل مرة واحدة ويتحفظ هنا (مش في الريبو)

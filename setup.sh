@@ -2,7 +2,7 @@
 # First-time setup on a fresh pod, then starts the tool. Usage: bash setup.sh
 set -e
 cd "$(dirname "$0")"
-apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg aria2 curl unzip fontconfig rclone p7zip-full xvfb fluxbox x11vnc novnc websockify wget
+apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg aria2 curl unzip fontconfig p7zip-full xvfb fluxbox x11vnc novnc websockify wget
 (apt-get install -y unrar || apt-get install -y rar || true)
 if ! command -v google-chrome >/dev/null 2>&1; then wget -q -O /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && apt-get install -y /tmp/chrome.deb && rm -f /tmp/chrome.deb; fi
 mkdir -p /workspace/models /workspace/glossaries /workspace/outputs /workspace/raw_episodes /root/.vnc

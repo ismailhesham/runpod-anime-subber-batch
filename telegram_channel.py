@@ -275,7 +275,7 @@ def ui_complete_login(code: str, password: str) -> str:
         _save_state(st)
         backup_session()
         _ready_cache.update({"ok": True, "at": time.time()})
-        return f"✅ اتسجل الدخول بنجاح باسم: {_fmt_me(me)}\nالجلسة اتحفظت واتنسخت على Drive — مش هتسجل تاني حتى لو البود اتقفل.\nدلوقتي دوس «إنشاء / فحص القناة»."
+        return f"✅ اتسجل الدخول بنجاح باسم: {_fmt_me(me)}\nالجلسة اتحفظت محلياً في /workspace.\nدلوقتي دوس «إنشاء / فحص القناة»."
 
     try:
         return _get_runner().run(_go(), timeout=90)
@@ -350,7 +350,7 @@ def ui_set_enabled(flag: bool) -> str:
         if not is_ready():
             return "⚠️ الرفع اتفعّل، بس تيليجرام لسه مش جاهز: كمّل تسجيل الدخول وإنشاء القناة من فوق."
         return "✅ الرفع على تيليجرام شغال — كل حلقة هتترفع على قناتك الخاصة أول بأول."
-    return "⏸️ الرفع على تيليجرام متوقف — الحلقات هتتحفظ محلي وعلى Drive بس."
+    return "⏸️ الرفع على تيليجرام متوقف — الحلقات هتتحفظ محلياً على البود بس."
 
 
 def is_ready() -> bool:
