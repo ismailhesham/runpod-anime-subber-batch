@@ -372,11 +372,11 @@ def load_settings() -> Dict:
         "extra_720p": True,
         "extra_480p": True,
         "codec": "h264_nvenc",
-        "preset": "p7",
+        "preset": "p4",
         "x265_preset": "slow",
         "cq": 27,
         "audio_bitrate": "copy",
-        "concurrency": 3,
+        "concurrency": 10,
         "queue_layout": "grid",
         "credit_translator": "",
         "credit_typesetter": "",
@@ -654,6 +654,19 @@ def save_extra_qualities_pref(q720: bool, q480: bool) -> None:
             cur = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         cur["extra_720p"] = bool(q720)
         cur["extra_480p"] = bool(q480)
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def save_speed_prefs(conc_v, preset_v: str) -> None:
+    try:
+        cur: Dict[str, Any] = {}
+        if SETTINGS_FILE.is_file():
+            cur = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        cur["concurrency"] = max(1, min(24, int(conc_v or 10)))
+        cur["preset"] = str(preset_v or "p4")
         SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
         SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
@@ -1600,7 +1613,7 @@ def step_batch_process(
             t.start()
 
         # ═══ وضع التوازي: حتى N حلقات مع بعض (التجهيز/الترجمة/التفريغ خيط واحد دايماً) ═══
-        conc_n = max(1, min(10, int(concurrency or 3)))
+        conc_n = max(1, min(24, int(concurrency or 10)))
         pending_gis = [g for g in range(1, total + 1) if g not in skip_set]
 
         def _grind_parallel():
@@ -3181,8 +3194,10 @@ def _build_clear_flow(cfg, demo=None):
             base = gr.Textbox(value=cfg["base_url"], label="Base URL")
             codec = gr.State("h264_nvenc")  # الكوديك ثابت: H.264 بكرت الشاشة
             cq = gr.State(23)  # CQ للجودات الإضافية (720p/480p) بس
-            concurrency = gr.Slider(1,10,value=cfg.get("concurrency",3),step=1,label="الحلقات المتزامنة")
             logo_position = gr.Dropdown([("أعلى اليمين","top-right"),("أعلى الشمال","top-left"),("أسفل اليمين","bottom-right"),("أسفل الشمال","bottom-left")],value=cfg.get("logo_position","top-right"),label="مكان اللوجو")
+        with gr.Row():
+            concurrency = gr.Slider(1, 24, value=min(24, max(1, int(cfg.get("concurrency", 10)))), step=1, label="⚡ عدد الحلقات المتزامنة مع بعض (مقترح 10 على كرت A40 — وحتى 24)")
+            nvenc_preset = gr.Dropdown([("🚀 سريع جداً · 2x أسرع (p4 - موصى به)", "p4"), ("⚖️ متوازن (p5)", "p5"), ("💎 بطيء / أقصى ضغط (p7)", "p7")], value=(cfg.get("preset", "p4") if cfg.get("preset") in ("p4","p5","p7") else "p4"), label="سرعة كرت الشاشة (NVENC)")
         gr.Markdown("**إخراج جودات إضافية تلقائياً (بعد انتهاء حرق النسخة الـ 1080p):**")
         with gr.Row():
             extra_720p = gr.Checkbox(value=bool(cfg.get("extra_720p", True)), label="🎞️ استخراج جودة 720p بعد الحرق")
@@ -3359,7 +3374,7 @@ def _build_clear_flow(cfg, demo=None):
     series.change(invalidate,outputs=[manifest,choices,next_button],queue=False)
     picks.change(invalidate,outputs=[manifest,choices,next_button])
     local_file.change(invalidate,outputs=[manifest,choices,next_button])
-    def run(items, selection, anime, provider_v, key_v, model_v, base_v, codec_v, cq_v, count_v, logo_v, selected_series, q720_v, q480_v):
+    def run(items, selection, anime, provider_v, key_v, model_v, base_v, codec_v, cq_v, count_v, logo_v, selected_series, q720_v, q480_v, preset_v):
         anime = anime if selected_series == SERIES_NEW_OPT else selected_series
         if not items:
             raise gr.Error("حمّل الملفات الأول.")
@@ -3368,7 +3383,7 @@ def _build_clear_flow(cfg, demo=None):
         ext_quals = tuple(q for q, on in ((720, bool(q720_v)), (480, bool(q480_v))) if on)
         args = [source_paths,anime,SERIES_NEW_OPT,"bleach_style",cfg.get("wrap_mode","sequential"),cfg.get("soften_exclaim",True),
                 "Auto (سحب ترجمة MKV إن وجدت، وإلا Whisper)","large-v3",provider_v,key_v,model_v,base_v,
-                codec_v,cq_v,cfg.get("preset","p6"),cfg.get("x265_preset","slow"),"copy",
+                codec_v,cq_v,(preset_v or cfg.get("preset","p4")),cfg.get("x265_preset","slow"),"copy",
                 cfg.get("credit_translator",""),cfg.get("credit_typesetter",""),cfg.get("credit_encoder",""),False,
                 logo_v,cfg.get("logo_opacity",0.47),cfg.get("logo_scale",0.115),[],{},False,count_v,"grid","",items,selection,ext_quals]
         completed = False
@@ -3457,7 +3472,9 @@ def _build_clear_flow(cfg, demo=None):
         yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), box.get("state", "failed") if box.get("state") != "pending" else "failed"
     extra_720p.change(save_extra_qualities_pref, [extra_720p, extra_480p], [], queue=False)
     extra_480p.change(save_extra_qualities_pref, [extra_720p, extra_480p], [], queue=False)
-    start_event = start.click(run,[manifest,choices,series,provider,key,model,base,codec,cq,concurrency,logo_position,series_picker,extra_720p,extra_480p],
+    concurrency.change(save_speed_prefs, [concurrency, nvenc_preset], [], queue=False)
+    nvenc_preset.change(save_speed_prefs, [concurrency, nvenc_preset], [], queue=False)
+    start_event = start.click(run,[manifest,choices,series,provider,key,model,base,codec,cq,concurrency,logo_position,series_picker,extra_720p,extra_480p,nvenc_preset],
                 [progress,logs,preview,videos,ass,job,en_files,subtitle_group,processing_group,result_group])
     upload_event = start_event.then(auto_upload, upload_args, [progress, logs, watch_links_box, dl_links_box, links, animerza_bulk_box, processing_group, upload_status])
     if tgchan:

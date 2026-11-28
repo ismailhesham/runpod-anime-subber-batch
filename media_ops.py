@@ -589,18 +589,20 @@ def extract_card_frame(video_path: str, frac: float = 0.5, width: int = 480) -> 
 
 
 def compute_auto_target_kbps(size_bytes: int, duration_s: float, width: int, height: int) -> int:
-    """معدل الفيديو المستهدف (kbps) عشان الناتج يطلع قريب من حجم الأصلي.
+    """معدل الفيديو المستهدف (kbps) عشان الناتج يطلع قريب من حجم الأصلي أو أصغر (بدون تضخم).
 
-    الفيديو ≈ 90% من معدل الأصلي الإجمالي (الباقي صوت بيتنسخ زي ما هو من غير إعادة تشفير)،
-    بحد أدنى متدرج مع الدقة عشان المصدر الضعيف أصلاً ميبوظش. 0 = مفيش كفاية بيانات (استخدم الجودة الثابتة).
+    الفيديو ≈ 85% من معدل الأصلي الإجمالي (مع ترك هامش للصوت والـ container)،
+    وبحد أقصى 2600k للـ 1080p عشان ملفات Nyaa الضخمة (1.4GB) ما تتضخمش وتفضل حادة بحجم ~500MB.
     """
     if duration_s <= 0 or size_bytes <= 0:
         return 0
     total_bps = size_bytes * 8 / duration_s
-    video_bps = total_bps * 0.90
-    pixels = (width or 1920) * (height or 1080)
-    floor_bps = 1_200_000 * pixels / (1920 * 1080)
-    return max(int(video_bps // 1000), int(floor_bps // 1000))
+    video_bps = total_bps * 0.85
+    pixels = max(1, (width or 1920) * (height or 1080))
+    scale = pixels / (1920 * 1080)
+    floor_kbps = max(350, int(950 * scale))
+    ceil_kbps = max(750, int(2600 * scale))
+    return min(ceil_kbps, max(floor_kbps, int(video_bps // 1000)))
 
 
 def burn_and_compress_native(
@@ -663,13 +665,15 @@ def burn_and_compress_native(
     def _build_v_args(eng: str) -> List[str]:
         if eng.endswith("_nvenc"):
             hevc10 = eng == "hevc_nvenc"
+            slow_two_pass = str(preset or "p4").strip().lower() in ("p6", "p7")
             if target_kbps:
-                # حجم تلقائي قريب من الأصلي: معدل متوسط + سقف مرن + حارس جودة
+                # بدون -cq منخفض يجبر الكرت يكبر الحجم في مشاهد الأكشن — سقف مرن +15% بس
                 v = [
                     "-c:v", eng, "-preset", preset, "-rc", "vbr",
-                    "-cq", "24", "-b:v", f"{target_kbps}k",
-                    "-maxrate", f"{int(target_kbps * 1.6)}k",
-                    "-bufsize", f"{target_kbps * 2}k",
+                    "-b:v", f"{target_kbps}k",
+                    "-maxrate", f"{int(target_kbps * 1.15)}k",
+                    "-bufsize", f"{int(target_kbps * 1.5)}k",
+                    "-qmin", "18", "-qmax", "38",
                     "-spatial-aq", "1", "-temporal-aq", "1",
                     "-pix_fmt", "p010le" if hevc10 else "yuv420p",
                 ]
@@ -681,12 +685,12 @@ def burn_and_compress_native(
                     "-pix_fmt", "p010le" if hevc10 else "yuv420p",
                 ]
             caps = _nvenc_opts(eng)
-            if "-multipass" in caps:
-                v += ["-multipass", "fullres"]  # better quality at the same size
+            if slow_two_pass and "-multipass" in caps:
+                v += ["-multipass", "fullres"]
             if "-bf" in caps:
-                v += ["-bf", "3"]  # B-frames shrink anime encodes noticeably
-            if "-rc-lookahead" in caps:
-                v += ["-rc-lookahead", "20"]  # lookahead = noticeably better quality-per-bit
+                v += ["-bf", "3"]
+            if slow_two_pass and "-rc-lookahead" in caps:
+                v += ["-rc-lookahead", "20"]
             if "-tune" in caps:
                 v += ["-tune", "hq"]
             if eng == "hevc_nvenc":
@@ -697,21 +701,20 @@ def burn_and_compress_native(
             base = ["-c:v", "libx265", "-preset", x265_preset, "-pix_fmt", "yuv420p"]
             if target_kbps:
                 base += ["-b:v", f"{target_kbps}k",
-                         "-maxrate", f"{int(target_kbps * 1.6)}k",
-                         "-bufsize", f"{target_kbps * 2}k"]
+                         "-maxrate", f"{int(target_kbps * 1.15)}k",
+                         "-bufsize", f"{int(target_kbps * 1.5)}k"]
             else:
                 base += ["-crf", str(cq)]
             return base + ["-x265-params", "aq-mode=3", "-tag:v", "hvc1"]
         if target_kbps:
-            return ["-c:v", "libx264", "-preset", "medium",
+            return ["-c:v", "libx264", "-preset", "veryfast",
                     "-b:v", f"{target_kbps}k",
-                    "-maxrate", f"{int(target_kbps * 1.6)}k",
-                    "-bufsize", f"{target_kbps * 2}k",
+                    "-maxrate", f"{int(target_kbps * 1.15)}k",
+                    "-bufsize", f"{int(target_kbps * 1.5)}k",
                     "-pix_fmt", "yuv420p"]
-        return ["-c:v", "libx264", "-preset", "medium", "-crf", str(cq), "-pix_fmt", "yuv420p"]
+        return ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(cq), "-pix_fmt", "yuv420p"]
 
-    # سلسلة البدائل: المحرك المطلوب أولاً، ثم h264 على الكرت، ثم المعالج.
-    # كرت بدون hevc_nvenc (أو محاولة GPU فشلت أثناء التشغيل) يكمل تلقائياً، وكل خطوة بتتسجل في اللوج.
+    # سلسلة البدائل: فك تشفير كرت الشاشة أولاً ثم بدون hwaccel ثم المعالج.
     if requested.endswith("_nvenc"):
         chain = [requested]
         if requested != "h264_nvenc":
@@ -719,15 +722,19 @@ def burn_and_compress_native(
         chain.append("libx265" if ("hevc" in requested or "x265" in requested) else "libx264")
     else:
         chain = [requested]
-    attempts: List[str] = []
+    attempts: List[Tuple[str, bool]] = []
     for eng in chain:
-        if eng.endswith("_nvenc") and not _has_nvenc(eng):
-            if log_cb:
-                log_cb(f"⚠️ نسخة ffmpeg على الجهاز ده من غير {eng} — هتخطاه وأجرب البديل.")
-            continue
-        attempts.append(eng)
+        if eng.endswith("_nvenc"):
+            if not _has_nvenc(eng):
+                if log_cb:
+                    log_cb(f"⚠️ نسخة ffmpeg على الجهاز ده من غير {eng} — هتخطاه وأجرب البديل.")
+                continue
+            attempts.append((eng, True))
+            attempts.append((eng, False))
+        else:
+            attempts.append((eng, False))
     if not attempts:
-        attempts = ["libx264"]
+        attempts = [("libx264", False)]
 
     vw_, vh_, _, total_dur = probe_video_info(video_path)
 
@@ -759,13 +766,14 @@ def burn_and_compress_native(
     )
     last_tail: List[str] = []
     ok = False
-    for attempt_i, eng in enumerate(attempts):
+    for attempt_i, (eng, use_hwdec) in enumerate(attempts):
         v_args = _build_v_args(eng)
-        if (eng != requested or attempt_i > 0) and log_cb:
+        if (eng != requested or attempt_i > 0) and log_cb and not (eng == requested and not use_hwdec):
             log_cb(f"🔄 المحرك المطلوب ({requested}) مش متاح أو فشل — هكمل بـ {eng}.")
+        in_flags = ["-hwaccel", "cuda"] if use_hwdec else []
         if use_logo:
             cmd = [
-                "ffmpeg", "-y", "-i", video_path, "-i", logo_path,
+                "ffmpeg", "-y", *in_flags, "-i", video_path, "-i", logo_path,
                 "-filter_complex", fc,
                 "-map", "[vout]", "-map", "0:a?", *v_args,
                 *a_args,
@@ -775,7 +783,7 @@ def burn_and_compress_native(
             ]
         else:
             cmd = [
-                "ffmpeg", "-y", "-i", video_path,
+                "ffmpeg", "-y", *in_flags, "-i", video_path,
                 *(["-vf", ",".join(vf_parts)] if vf_parts else []), *v_args,
                 *a_args,
                 "-movflags", "+faststart",
@@ -896,18 +904,15 @@ def burn_episode(
         src_size = Path(video_path).stat().st_size
         vw, vh, _, src_dur = probe_video_info(video_path)
         target_kbps = compute_auto_target_kbps(src_size, src_dur, vw, vh)
-        if target_kbps and codec == "h264_nvenc":
-            # H.264 أقل كفاءة من HEVC: نزود المستهدف 25% عشان نحافظ على الجودة (الحجم يفضل ~1.1-1.2 من الأصل)
-            target_kbps = int(target_kbps * 1.25)
     except Exception:
         target_kbps = 0
     if target_kbps:
-        log(f"🔥 BURN · حرق الترجمة واللوجو بحجم تلقائي قريب من الأصلي: فيديو ~{target_kbps}k بت/ث.")
+        log(f"🔥 BURN · حرق الترجمة واللوجو بحجم متوازن (<= الأصلي): فيديو ~{target_kbps}k بت/ث ({codec}/{preset}).")
     else:
-        log("🔥 BURN · حرق الترجمة واللوجو، جودة 16 (تعذر حساب معدل المصدر).")
+        log("🔥 BURN · حرق الترجمة واللوجو بجودة 23 (تعذر حساب معدل المصدر).")
     try:
         burn_and_compress_native(video_path, ass_path, str(burn_tmp), fonts_dir,
-            codec=codec, cq=16, preset=preset, x265_preset=x265_preset,
+            codec=codec, cq=23, preset=preset, x265_preset=x265_preset,
             audio_bitrate="copy", target_kbps=target_kbps, logo_path=logo_path, logo_position=logo_position,
             logo_opacity=logo_opacity, logo_scale=logo_scale, log_cb=log_cb,
             progress_cb=progress("BURN · الحرق", 0, 0.95))
@@ -951,19 +956,32 @@ def transcode_burned_variant(
         raise ValueError(f"المصدر ({src_h}p) مش أعلى من الجودة المطلوبة ({target_height}p).")
 
     tmp_out = out.with_name(f"{out.stem}.transcoding.{time.time_ns()}.mp4")
+    fast_codec = "h264_nvenc" if str(codec).endswith("_nvenc") and _has_nvenc("h264_nvenc") else codec
+    fast_preset = "p3" if str(fast_codec).endswith("_nvenc") else preset
+    try:
+        base_kbps = int((src.stat().st_size * 8 / max(1.0, src_dur)) * 0.85 // 1000) if src_dur > 0 else 2000
+    except Exception:
+        base_kbps = 2000
+    if int(target_height) <= 480:
+        v_target = max(350, min(680, int(base_kbps * 0.27)))
+        v_audio = "96k"
+    else:
+        v_target = max(600, min(1300, int(base_kbps * 0.50)))
+        v_audio = "128k"
     if log_cb:
-        log_cb(f"🎞️ إنشاء نسخة {target_height}p من الملف المحروق ({src.name})...")
+        log_cb(f"🎞️ إنشاء نسخة {target_height}p ({v_target}k · {fast_codec}/{fast_preset}) من {src.name}...")
     try:
         burn_and_compress_native(
             video_path=str(src),
             ass_path="",
             output_path=str(tmp_out),
             fonts_dir="",
-            codec=codec,
+            codec=fast_codec,
             cq=int(cq),
-            preset=preset,
+            preset=fast_preset,
             x265_preset=x265_preset,
-            audio_bitrate=audio_bitrate,
+            audio_bitrate=v_audio,
+            target_kbps=v_target,
             logo_path="",
             scale_height=int(target_height),
             log_cb=log_cb,
