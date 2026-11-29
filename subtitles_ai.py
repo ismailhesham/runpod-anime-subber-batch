@@ -532,6 +532,87 @@ def parse_source_subtitles(sub_path: str) -> List[SubEntry]:
     return entries
 
 
+def shift_subtitle_entries(entries: List[SubEntry], offset_ms: int) -> None:
+    """Shift start_ms and end_ms in-place cleanly, clamping to >= 0."""
+    delta = int(offset_ms or 0)
+    if not delta:
+        return
+    for ev in entries:
+        ev.start_ms = max(0, int(ev.start_ms) + delta)
+        ev.end_ms = max(ev.start_ms + 200, int(ev.end_ms) + delta)
+
+
+def auto_align_subtitle_entries(
+    target_entries: List[SubEntry],
+    ref_sub_path: str,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> int:
+    """Detect and fix constant timing offset (e.g. Mirai WEB vs BD release) against MKV's native subtitle track."""
+    if not ref_sub_path or not os.path.isfile(ref_sub_path):
+        return 0
+    try:
+        ref_all = parse_source_subtitles(ref_sub_path)
+    except Exception:
+        return 0
+
+    def _dlg_only(items: List[SubEntry]) -> List[SubEntry]:
+        return [
+            e for e in items
+            if not getattr(e, "keep_untranslated", False)
+            and getattr(e, "target_style", "") != "Signs"
+            and (int(e.end_ms) - int(e.start_ms)) >= 450
+            and int(e.start_ms) >= 12000
+        ][:320]
+
+    tgt_dlg = _dlg_only(target_entries)
+    ref_dlg = _dlg_only(ref_all)
+    if len(tgt_dlg) < 15 or len(ref_dlg) < 15:
+        return 0
+
+    # Quantize pairwise start-time differences within +-25s when line durations are roughly similar
+    bin_hits: Dict[int, List[Tuple[int, int]]] = {}
+    for ti, t_ev in enumerate(tgt_dlg):
+        t_dur = int(t_ev.end_ms) - int(t_ev.start_ms)
+        for r_ev in ref_dlg:
+            d_ms = int(r_ev.start_ms) - int(t_ev.start_ms)
+            if d_ms < -25000 or d_ms > 25000:
+                continue
+            r_dur = int(r_ev.end_ms) - int(r_ev.start_ms)
+            if abs(r_dur - t_dur) > 1800:
+                continue
+            bk = int(round(d_ms / 200.0) * 200)
+            bin_hits.setdefault(bk, []).append((ti, d_ms))
+
+    if not bin_hits:
+        return 0
+
+    best_bin = max(
+        bin_hits.keys(),
+        key=lambda b: len({ti for k in (b - 200, b, b + 200) for ti, _ in bin_hits.get(k, ())}),
+    )
+    peak_pairs = [pair for k in (best_bin - 400, best_bin - 200, best_bin, best_bin + 200, best_bin + 400) for pair in bin_hits.get(k, ())]
+    zero_pairs = [pair for k in (-400, -200, 0, 200, 400) for pair in bin_hits.get(k, ())]
+    peak_unique = len({ti for ti, _ in peak_pairs})
+    zero_unique = len({ti for ti, _ in zero_pairs})
+
+    if not peak_pairs:
+        return 0
+    vals = sorted(d for _, d in peak_pairs)
+    shift_ms = int(vals[len(vals) // 2])
+
+    min_agree = max(15, int(len(tgt_dlg) * 0.25))
+    if abs(shift_ms) < 350 or peak_unique < min_agree or peak_unique < int(zero_unique * 1.5):
+        return 0
+
+    shift_subtitle_entries(target_entries, shift_ms)
+    if log_cb:
+        log_cb(
+            f"⏱️ ضبط تلقائي للتوقيت: تم تحريك الترجمة {shift_ms / 1000.0:+.2f} ثانية "
+            f"لتطابق توقيت الفيديو ({peak_unique}/{len(tgt_dlg)} سطر متطابق)."
+        )
+    return shift_ms
+
+
 def _call_llm_json(
     system_prompt: str,
     user_payload: str,

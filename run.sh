@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start the batch tool on port 7860 (stops an older copy of itself first).
+# Start the batch tool on port 7860 (plus desktop noVNC on port 6080).
 cd "$(dirname "$0")"
 
 FORCE_KEYS=0
@@ -22,6 +22,26 @@ if [ "$SKIP_KEYS" -eq 0 ] && [ -f "$PWD/vault_cli.py" ]; then
   fi
 fi
 
+# تأكيد تشغيل سطح المكتب على بورت 6080 (noVNC + Chrome للرفع اليدوي لو الـ API وقف)
+VNCPASS_FILE=/workspace/.vnc_login
+if [ ! -s "$VNCPASS_FILE" ]; then (umask 077; python3 -c "import secrets;print(secrets.token_urlsafe(6))" > "$VNCPASS_FILE"); fi
+VNC_PASS_VALUE=$(cat "$VNCPASS_FILE")
+if command -v Xvfb >/dev/null 2>&1 && command -v websockify >/dev/null 2>&1; then
+  if ! pgrep -f "websockify.*6080" >/dev/null 2>&1; then
+    mkdir -p /root/.vnc /workspace/chrome_profile /workspace/outputs
+    ln -sf /usr/share/novnc/vnc.html /usr/share/novnc/index.html 2>/dev/null || true
+    x11vnc -storepasswd "$VNC_PASS_VALUE" /root/.vnc/passwd >/dev/null 2>&1 || true
+    pgrep -f "Xvfb :99" >/dev/null 2>&1 || (nohup Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 < /dev/null &)
+    sleep 1
+    pgrep -f "fluxbox" >/dev/null 2>&1 || (DISPLAY=:99 nohup fluxbox >/dev/null 2>&1 < /dev/null &)
+    pgrep -f "x11vnc.*5900" >/dev/null 2>&1 || (nohup x11vnc -display :99 -rfbauth /root/.vnc/passwd -listen 127.0.0.1 -rfbport 5900 -forever -shared >/dev/null 2>&1 < /dev/null &)
+    (nohup websockify --web=/usr/share/novnc 0.0.0.0:6080 127.0.0.1:5900 >/dev/null 2>&1 < /dev/null &)
+    if command -v google-chrome >/dev/null 2>&1 && ! pgrep -f "google-chrome" >/dev/null 2>&1; then
+      (DISPLAY=:99 nohup google-chrome --no-sandbox --disable-dev-shm-usage --user-data-dir=/workspace/chrome_profile https://playmogo.com https://www.mp4upload.com https://uqload.cx https://upfiles.com file:///workspace/outputs >/dev/null 2>&1 < /dev/null &)
+    fi
+  fi
+fi
+
 pkill -f "python3 $PWD/app.py" 2>/dev/null || true
 sleep 1
 # باسورد الواجهة: بيتعمل مرة واحدة ويتحفظ هنا (مش في الريبو)
@@ -32,4 +52,5 @@ UI_PASS_VALUE=$(cat "$LOGIN")
 sleep 8
 tail -n 5 /workspace/app.log
 echo "UI login: user=admin  password=$UI_PASS_VALUE  (محفوظ في $LOGIN)"
-echo "READY (batch) - open RunPod Connect > HTTP Service on port 7860"
+echo "noVNC Desktop (port 6080): password=$VNC_PASS_VALUE  (للرفع اليدوي من Chrome)"
+echo "READY (batch) - open RunPod Connect > HTTP Service on port 7860 (or 6080 for Desktop Chrome)"

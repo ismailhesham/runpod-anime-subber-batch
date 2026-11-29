@@ -55,6 +55,7 @@ from cloud_uploaders import (
 from subtitles_ai import (
     _glossary_dir,
     _glossary_slug,
+    auto_align_subtitle_entries,
     ensure_style_profile,
     extract_embedded_subtitle,
     learn_glossary_from_translation,
@@ -62,6 +63,7 @@ from subtitles_ai import (
     parse_source_subtitles,
     probe_embedded_subtitles,
     save_series_glossary,
+    shift_subtitle_entries,
     transcribe_with_whisper,
     translate_entries,
     write_responsive_ass,
@@ -76,7 +78,7 @@ except Exception:
 BASE_DIR = Path(__file__).resolve().parent
 FONTS_DIR = BASE_DIR / "fonts"
 LOGO_FILE = BASE_DIR / "assets" / "logo.png"
-BATCH_SIZE = 24
+BATCH_SIZE = 10
 STORAGE_ROOT = Path(os.environ.get("RUNPOD_OUTPUT_ROOT", "/workspace/outputs"))
 RAW_CACHE_ROOT = Path(os.environ.get("RUNPOD_RAW_CACHE", "/workspace/raw_episodes"))
 LEGACY_TEMP_ROOT = Path(os.environ.get("RUNPOD_TEMP_ROOT", "/workspace/tmp_downloads"))
@@ -377,6 +379,7 @@ def load_settings() -> Dict:
         "cq": 27,
         "audio_bitrate": "copy",
         "concurrency": 10,
+        "upload_concurrency": 5,
         "queue_layout": "grid",
         "credit_translator": "",
         "credit_typesetter": "",
@@ -671,6 +674,72 @@ def save_speed_prefs(conc_v, preset_v: str) -> None:
         SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         pass
+
+
+def save_upload_conc_pref(val) -> None:
+    try:
+        uconc = max(1, min(10, int(val or 5)))
+        cur: Dict[str, Any] = {}
+        if SETTINGS_FILE.is_file():
+            cur = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        cur["upload_concurrency"] = uconc
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _desktop_6080_status_text(job_state: Optional[Dict] = None) -> str:
+    vnc_file = Path("/workspace/.vnc_login")
+    pw = ""
+    try:
+        if vnc_file.is_file():
+            pw = vnc_file.read_text(encoding="utf-8").strip()
+    except Exception:
+        pw = ""
+    folder = (job_state or {}).get("folder") or str(STORAGE_ROOT)
+    return (
+        f"📁 **مسار ملفات الحلقات على البود (للاختيار في متصفح Chrome على بورت 6080):**\n"
+        f"`{folder}`\n\n"
+        f"🔑 **باسورد بورت 6080 (noVNC):** `{pw or 'شغّل run.sh لتوليده أو افتح /workspace/.vnc_login'}`\n\n"
+        "💡 افتح **RunPod ← Connect ← HTTP Service [Port 6080]** وسجّل بالباسورد ده عشان ترفع يدوياً من Chrome على أي موقع!"
+    )
+
+
+def launch_desktop_6080_browser(job_state: Optional[Dict] = None) -> str:
+    folder = (job_state or {}).get("folder") or str(STORAGE_ROOT)
+    if not Path(folder).is_dir():
+        folder = str(STORAGE_ROOT)
+    urls = [
+        f"file://{folder}",
+        "http://localhost:5050",
+        "https://playmogo.com",
+        "https://www.mp4upload.com",
+        "https://uqload.cx",
+        "https://byse.sx",
+        "https://upfiles.com",
+        "https://gofile.io",
+        "https://pixeldrain.com",
+    ]
+    if shutil.which("google-chrome"):
+        try:
+            env = dict(os.environ, DISPLAY=":99")
+            subprocess.Popen(
+                [
+                    "google-chrome",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--user-data-dir=/workspace/chrome_profile",
+                    *urls,
+                ],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return "✅ تم فتح مجلد الحلقات + مواقع الرفع جوه Chrome على بورت 6080!\n\n" + _desktop_6080_status_text(job_state)
+        except Exception as exc:
+            return f"⚠️ تعذر فتح Chrome تلقائياً ({exc}). افتح بورت 6080 يدوياً.\n\n" + _desktop_6080_status_text(job_state)
+    return "ℹ️ Google Chrome مش متثبت محلياً — تقدر تفتح بورت 6080 بعد ما تشغيل setup.sh على RunPod.\n\n" + _desktop_6080_status_text(job_state)
 
 
 def step_save_manual_sub(series_name_val: str, ep_num, file_obj) -> str:
@@ -999,6 +1068,7 @@ def step_batch_process(
     downloaded_manifest=None,
     subtitle_choices=None,
     extra_qualities: Optional[Tuple[int, ...]] = None,
+    sub_offset_sec: float = 0.0,
 ):
     """Season batch mode: one or more torrent links (each may hold a whole season or more),
     download all episodes, translate + burn + compress each, and collect them into one
@@ -1411,6 +1481,7 @@ def step_batch_process(
             work_dir_m.mkdir(parents=True, exist_ok=True)
             manual_dir.mkdir(parents=True, exist_ok=True)
             # لو فيه ترجمة مدمجة: احفظ نسخة إنجليزية للتحميل قبل الاستنى — هو بيترجم منها برا
+            src_m = ""
             try:
                 probe_m = probe_embedded_subtitles(str(vid_m))
                 if probe_m is not None:
@@ -1441,6 +1512,12 @@ def step_batch_process(
             entries_m = parse_source_subtitles(str(target))
             if not entries_m:
                 raise ValueError(f"ملف الترجمة اليدوي للحلقة {gi_m} فاضي أو غير مقروء.")
+            if src_m and str(vid_m.resolve()) not in arabic_ready:
+                auto_align_subtitle_entries(entries_m, src_m, log_cb=cb)
+            manual_shift_ms = int(round(float(sub_offset_sec or 0.0) * 1000.0))
+            if manual_shift_ms:
+                shift_subtitle_entries(entries_m, manual_shift_ms)
+                cb(f"⏱️ {ep_label_m}: إزاحة يدوية {manual_shift_ms / 1000.0:+.2f} ثانية.")
             translations_m = {e.index: getattr(e, "plain_text", "") for e in entries_m}
             vw_m, vh_m, _, _ = probe_video_info(str(vid_m))
             ep_ass_m = ass_root / f"{branded_stem(f'{series_dot}.{ep_label_m}', quality_token(vh_m))}.ass"
@@ -1563,6 +1640,11 @@ def step_batch_process(
                 base_url=base_url,
                 log_cb=cb,
             )
+
+            manual_shift_p = int(round(float(sub_offset_sec or 0.0) * 1000.0))
+            if manual_shift_p:
+                shift_subtitle_entries(entries_p, manual_shift_p)
+                cb(f"⏱️ {ep_label_p}: إزاحة يدوية {manual_shift_p / 1000.0:+.2f} ثانية.")
 
             vw_p, vh_p, _, _ = probe_video_info(str(vid_p))
             ep_ass_p = ass_root / f"{branded_stem(f'{series_dot}.{ep_label_p}', quality_token(vh_p))}.ass"
@@ -2065,6 +2147,7 @@ def step2_approve_and_upload(
     enable_telegram: bool = False, series_name: str = "", series_pick: str = "",
     status_box: Optional[Dict] = None,
     enable_upfiles: bool = False, upfiles_key: str = "",
+    upload_concurrency: int = 5,
 ):
     def _set_state(value: str) -> None:
         if status_box is not None:
@@ -2185,128 +2268,236 @@ def step2_approve_and_upload(
             raise res_box["err"]  # type: ignore[misc]
         return res_box.get("val")
 
-    xfs_targets = [
-        ("dood", "Dood", enable_dood, dood_api_key, dood_mirror or "https://playmogo.com"),
-        ("mp4upload", "Mp4upload", enable_mp4upload, mp4upload_key, ""),
-        ("uqload", "Uqload", enable_uqload, uqload_key, uqload_domain or "https://uqload.cx"),
-        ("streamwish", "Streamwish", enable_streamwish, streamwish_key, ""),
-        ("filemoon", "Filemoon", enable_filemoon, filemoon_key, ""),
+    host_specs: List[Tuple[str, bool, Callable[..., Dict[str, str]]]] = [
+        ("Dood", enable_dood, lambda p, log_cb, progress_cb: upload_to_xfs_host(
+            "dood", p, dood_api_key, domain_override=dood_mirror or "https://playmogo.com",
+            log_cb=log_cb, progress_cb=progress_cb,
+        )),
+        ("Mp4upload", enable_mp4upload, lambda p, log_cb, progress_cb: upload_to_xfs_host(
+            "mp4upload", p, mp4upload_key, log_cb=log_cb, progress_cb=progress_cb,
+        )),
+        ("Uqload", enable_uqload, lambda p, log_cb, progress_cb: upload_to_xfs_host(
+            "uqload", p, uqload_key, domain_override=uqload_domain or "https://uqload.cx",
+            log_cb=log_cb, progress_cb=progress_cb,
+        )),
+        ("Streamwish", enable_streamwish, lambda p, log_cb, progress_cb: upload_to_xfs_host(
+            "streamwish", p, streamwish_key, log_cb=log_cb, progress_cb=progress_cb,
+        )),
+        ("Filemoon", enable_filemoon, lambda p, log_cb, progress_cb: upload_to_xfs_host(
+            "filemoon", p, filemoon_key, log_cb=log_cb, progress_cb=progress_cb,
+        )),
+        ("Pixeldrain", enable_pixeldrain, lambda p, log_cb, progress_cb: upload_to_pixeldrain(
+            p, pixeldrain_key, log_cb=log_cb, progress_cb=progress_cb,
+        )),
+        ("GoFile", enable_gofile, lambda p, log_cb, progress_cb: upload_to_gofile(
+            p, gofile_token, log_cb=log_cb, progress_cb=progress_cb,
+        )),
+        ("UpFiles", enable_upfiles, lambda p, log_cb, progress_cb: upload_to_upfiles(
+            p, upfiles_key, log_cb=log_cb, progress_cb=progress_cb,
+        )),
     ]
 
+    ordered_items: List[Dict[str, Any]] = []
+    q_rank = {"1080p": 0, "720p": 1, "480p": 2}
+    for idx0, (q_label, mp4_path) in enumerate(job_state["files"].items()):
+        try:
+            ep_n = int(extract_episode_number(Path(mp4_path).name) or 0)
+        except Exception:
+            ep_n = 0
+        if ep_n <= 0:
+            m_gi = re.search(r"ep0*(\d+)", str(q_label), re.I)
+            ep_n = int(m_gi.group(1)) if m_gi else 1
+        srv_qual, dl_qual = _quality_tags(mp4_path, str(q_label))
+        ordered_items.append({
+            "idx": idx0,
+            "ep_n": ep_n,
+            "srv_qual": srv_qual,
+            "dl_qual": dl_qual,
+            "path": mp4_path,
+            "name": Path(mp4_path).name,
+        })
+    ordered_items.sort(key=lambda it: (it["ep_n"], q_rank.get(it["dl_qual"], 9), it["idx"]))
+
+    # نتائج مرتبة حسب (idx, host_name) عشان الروابط تفضل مرتبة بالحلقات والجودات حتى مع الرفع المتوازي
+    host_results: Dict[int, Dict[str, Dict[str, str]]] = {it["idx"]: {} for it in ordered_items}
+    tg_results: Dict[int, str] = {}
+
+    def _rebuild_outputs() -> Tuple[str, str, str, str]:
+        w_lines: List[str] = []
+        d_lines: List[str] = []
+        bw_lines: List[str] = []
+        bd_lines: List[str] = []
+        rep_lines: List[str] = [f"📁 مسار الحفظ المحلي على RunPod:\n  {job_state['folder']}\n"]
+        host_order = [name for name, on, _ in host_specs if on]
+
+        for it in ordered_items:
+            idx0 = it["idx"]
+            ep_n = it["ep_n"]
+            srv_qual = it["srv_qual"]
+            dl_qual = it["dl_qual"]
+            ep_w: List[str] = []
+            ep_d: List[str] = []
+            ep_rep: List[str] = []
+            res_map = host_results.get(idx0, {})
+            for h_name in host_order:
+                r = res_map.get(h_name)
+                if not r:
+                    continue
+                if r.get("error"):
+                    ep_rep.append(f"  {h_name}: ❌ فشل ({r['error']})")
+                    continue
+                if r.get("embed_url"):
+                    ep_rep.append(f"  {h_name} Embed: {r['embed_url']}")
+                    ep_w.append(f"{h_name} ({srv_qual}): {r['embed_url']}")
+                    bw_lines.append(f"{ep_n} | {h_name} | {srv_qual} | {r['embed_url']}")
+                if r.get("download_url"):
+                    ep_rep.append(f"  {h_name} Download: {r['download_url']}")
+                    ep_d.append(f"{h_name} ({dl_qual}): {r['download_url']}")
+                    bd_lines.append(f"[DL] {ep_n} | {h_name} | {dl_qual} | مترجم | {r['download_url']}")
+            if idx0 in tg_results:
+                ep_rep.append(f"  Telegram: {tg_results[idx0]}")
+            if ep_rep:
+                rep_lines.append(f"=== حلقة {ep_n} [{dl_qual}] ({it['name']}) ===")
+                rep_lines.extend(ep_rep)
+                rep_lines.append("")
+            if ep_w:
+                w_lines.append(f"--- الحلقة {ep_n} [{dl_qual}] ---")
+                w_lines.extend(ep_w)
+                w_lines.append("")
+            if ep_d:
+                d_lines.append(f"--- الحلقة {ep_n} [{dl_qual}] ---")
+                d_lines.extend(ep_d)
+                d_lines.append("")
+
+        w_txt = "\n".join(w_lines).strip()
+        d_txt = "\n".join(d_lines).strip()
+        b_txt = "\n".join(bw_lines + ([""] if bw_lines and bd_lines else []) + bd_lines)
+        r_txt = "\n".join(rep_lines)
+        return w_txt, d_txt, r_txt, b_txt
+
+    u_conc = max(1, min(10, int(upload_concurrency or 5)))
     success_uploads = 0
     failed_uploads = 0
 
     try:
-        for q_label, mp4_path in job_state["files"].items():
-            try:
-                ep_n = int(extract_episode_number(Path(mp4_path).name) or 0)
-            except Exception:
-                ep_n = 0
-            if ep_n <= 0:
-                m_gi = re.search(r"ep0*(\d+)", str(q_label), re.I)
-                ep_n = int(m_gi.group(1)) if m_gi else 1
-            srv_qual, dl_qual = _quality_tags(mp4_path, str(q_label))
+        total_items = len(ordered_items)
+        for srv_name, is_on, upload_fn in host_specs:
+            if not is_on or not ordered_items:
+                continue
+            n_workers = min(u_conc, total_items)
+            push(f"🚀 بدء رفع جميع الحلقات ({total_items} ملف) على سيرفر {srv_name} بالتوازي ({n_workers}x)...")
+            ev_q: queue.Queue = queue.Queue()
+            work_q: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+            for it in ordered_items:
+                work_q.put(it)
 
-            links_report.append(f"=== حلقة {ep_n} [{dl_qual}] ({Path(mp4_path).name}) ===")
-            ep_watch_rows: List[str] = []
-            ep_dl_rows: List[str] = []
+            item_pcts: Dict[int, float] = {it["idx"]: 0.0 for it in ordered_items}
+            done_host = 0
 
-            for host_id, srv_name, is_on, host_key, dom_ov in xfs_targets:
-                if not is_on:
-                    continue
-                try:
-                    hres = yield from run_upload_live(
-                        upload_to_xfs_host, host_id, mp4_path, host_key,
-                        domain_override=dom_ov,
-                        badge=f"UPLOAD · {srv_name.upper()} [EP{ep_n} {dl_qual}]",
-                        title=f"رفع الحلقة {ep_n} ({dl_qual}) على {srv_name}...",
+            def _host_worker() -> None:
+                while True:
+                    try:
+                        it = work_q.get_nowait()
+                    except queue.Empty:
+                        return
+                    idx0 = it["idx"]
+                    ep_n = it["ep_n"]
+                    dl_qual = it["dl_qual"]
+                    mp4_p = it["path"]
+
+                    def _p_cb(pct: float, metrics: str, detail: str, _i=idx0, _e=ep_n, _q=dl_qual) -> None:
+                        ev_q.put(("prog", _i, float(pct), f"EP{_e} [{_q}]: {metrics}", str(detail or "")))
+
+                    def _l_cb(msg: str) -> None:
+                        ev_q.put(("log", str(msg)))
+
+                    last_exc: Optional[Exception] = None
+                    res_u: Optional[Dict[str, str]] = None
+                    for attempt_u in (1, 2):
+                        try:
+                            res_u = upload_fn(mp4_p, log_cb=_l_cb, progress_cb=_p_cb)
+                            last_exc = None
+                            break
+                        except Exception as exc_u:
+                            last_exc = exc_u
+                            if attempt_u == 1:
+                                ev_q.put(("log", f"🔄 إعادة محاولة رفع EP{ep_n} [{dl_qual}] على {srv_name} بعد خطأ مؤقت: {exc_u}"))
+                                time.sleep(2)
+                    if res_u is not None:
+                        ev_q.put(("done", idx0, res_u))
+                    else:
+                        ev_q.put(("err", idx0, ep_n, dl_qual, str(last_exc or "Unknown error")))
+
+            workers = [threading.Thread(target=_host_worker, daemon=True) for _ in range(n_workers)]
+            for w in workers:
+                w.start()
+
+            cur_met, cur_det = f"تجهيز {n_workers} عمليات رفع متزامنة...", ""
+            last_y = 0.0
+            while any(w.is_alive() for w in workers) or not ev_q.empty():
+                dirty = False
+                while not ev_q.empty():
+                    ev = ev_q.get_nowait()
+                    dirty = True
+                    kind = ev[0]
+                    if kind == "prog":
+                        _, _i, _p, _m, _d = ev
+                        item_pcts[_i] = max(item_pcts.get(_i, 0.0), min(99.0, _p))
+                        cur_met, cur_det = _m, _d
+                    elif kind == "log":
+                        push(ev[1])
+                    elif kind == "done":
+                        _, _i, _res = ev
+                        item_pcts[_i] = 100.0
+                        host_results[_i][srv_name] = _res
+                        done_host += 1
+                        success_uploads += 1
+                    elif kind == "err":
+                        _, _i, _en, _dq, _es = ev
+                        item_pcts[_i] = 100.0
+                        host_results[_i][srv_name] = {"error": _es}
+                        done_host += 1
+                        failed_uploads += 1
+                        push(f"⚠️ فشل رفع EP{_en} [{_dq}] على {srv_name}: {_es} — مكملين الباقي.")
+
+                now_m = time.monotonic()
+                if dirty and (now_m - last_y >= 0.4 or not any(w.is_alive() for w in workers)):
+                    last_y = now_m
+                    avg_pct = sum(item_pcts.values()) / max(1, total_items)
+                    w_txt, d_txt, r_txt, b_txt = _rebuild_outputs()
+                    yield (
+                        render_progress_hud(
+                            avg_pct,
+                            f"UPLOAD · {srv_name.upper()} ({done_host}/{total_items} · {n_workers}x)",
+                            f"جاري رفع الكل على {srv_name} بالتوازي ({done_host} من {total_items})...",
+                            cur_met,
+                            cur_det,
+                            mode="violet",
+                        ),
+                        "\n".join(logs[-150:]),
+                        w_txt,
+                        d_txt,
+                        r_txt,
+                        b_txt,
                     )
-                    if hres.get("embed_url"):
-                        links_report.append(f"  {srv_name} Embed: {hres['embed_url']}")
-                        ep_watch_rows.append(f"{srv_name} ({srv_qual}): {hres['embed_url']}")
-                        bulk_watch_lines.append(f"{ep_n} | {srv_name} | {srv_qual} | {hres['embed_url']}")
-                    if hres.get("download_url"):
-                        links_report.append(f"  {srv_name} Download: {hres['download_url']}")
-                        ep_dl_rows.append(f"{srv_name} ({dl_qual}): {hres['download_url']}")
-                        bulk_dl_lines.append(f"[DL] {ep_n} | {srv_name} | {dl_qual} | مترجم | {hres['download_url']}")
-                    success_uploads += 1
-                except Exception as host_exc:
-                    failed_uploads += 1
-                    push(f"⚠️ فشل رفع EP{ep_n} على {srv_name}: {host_exc} — مكملين باقي السيرفرات.")
-                    links_report.append(f"  {srv_name}: ❌ فشل ({host_exc})")
+                time.sleep(0.2)
+            for w in workers:
+                w.join()
+            push(f"✅ انتهى سيرفر {srv_name} بالكامل ({done_host}/{total_items}).")
 
-            if enable_pixeldrain:
-                try:
-                    px_res = yield from run_upload_live(
-                        upload_to_pixeldrain, mp4_path, pixeldrain_key,
-                        badge=f"UPLOAD · PIXELDRAIN [EP{ep_n} {dl_qual}]",
-                        title=f"رفع الحلقة {ep_n} ({dl_qual}) على Pixeldrain...",
-                    )
-                    if px_res.get("embed_url"):
-                        links_report.append(f"  Pixeldrain Embed: {px_res['embed_url']}")
-                        ep_watch_rows.append(f"Pixeldrain ({srv_qual}): {px_res['embed_url']}")
-                        bulk_watch_lines.append(f"{ep_n} | Pixeldrain | {srv_qual} | {px_res['embed_url']}")
-                    if px_res.get("download_url"):
-                        links_report.append(f"  Pixeldrain Download: {px_res['download_url']}")
-                        ep_dl_rows.append(f"Pixeldrain ({dl_qual}): {px_res['download_url']}")
-                        bulk_dl_lines.append(f"[DL] {ep_n} | Pixeldrain | {dl_qual} | مترجم | {px_res['download_url']}")
-                    success_uploads += 1
-                except Exception as px_exc:
-                    failed_uploads += 1
-                    push(f"⚠️ فشل رفع EP{ep_n} على Pixeldrain: {px_exc}")
-                    links_report.append(f"  Pixeldrain: ❌ فشل ({px_exc})")
-
-            if enable_gofile:
-                try:
-                    gf_res = yield from run_upload_live(
-                        upload_to_gofile, mp4_path, gofile_token,
-                        badge=f"UPLOAD · GOFILE [EP{ep_n} {dl_qual}]",
-                        title=f"رفع الحلقة {ep_n} ({dl_qual}) على GoFile...",
-                    )
-                    if gf_res.get("download_url"):
-                        links_report.append(f"  GoFile Download: {gf_res['download_url']}")
-                        ep_dl_rows.append(f"GoFile ({dl_qual}): {gf_res['download_url']}")
-                        bulk_dl_lines.append(f"[DL] {ep_n} | GoFile | {dl_qual} | مترجم | {gf_res['download_url']}")
-                    success_uploads += 1
-                except Exception as gf_exc:
-                    failed_uploads += 1
-                    push(f"⚠️ فشل رفع EP{ep_n} على GoFile: {gf_exc}")
-                    links_report.append(f"  GoFile: ❌ فشل ({gf_exc})")
-
-            if enable_upfiles:
-                try:
-                    uf_res = yield from run_upload_live(
-                        upload_to_upfiles, mp4_path, upfiles_key,
-                        badge=f"UPLOAD · UPFILES [EP{ep_n} {dl_qual}]",
-                        title=f"رفع الحلقة {ep_n} ({dl_qual}) على UpFiles...",
-                    )
-                    if uf_res.get("download_url"):
-                        links_report.append(f"  UpFiles Download: {uf_res['download_url']}")
-                        ep_dl_rows.append(f"UpFiles ({dl_qual}): {uf_res['download_url']}")
-                        bulk_dl_lines.append(f"[DL] {ep_n} | UpFiles | {dl_qual} | مترجم | {uf_res['download_url']}")
-                    success_uploads += 1
-                except Exception as uf_exc:
-                    failed_uploads += 1
-                    push(f"⚠️ فشل رفع EP{ep_n} على UpFiles: {uf_exc}")
-                    links_report.append(f"  UpFiles: ❌ فشل ({uf_exc})")
-
-            if ep_watch_rows:
-                watch_box_lines.append(f"--- الحلقة {ep_n} [{dl_qual}] ---")
-                watch_box_lines.extend(ep_watch_rows)
-                watch_box_lines.append("")
-            if ep_dl_rows:
-                dl_box_lines.append(f"--- الحلقة {ep_n} [{dl_qual}] ---")
-                dl_box_lines.extend(ep_dl_rows)
-                dl_box_lines.append("")
-
-            if enable_telegram:
-                if not tgchan:
-                    failed_uploads += 1
-                    push("⚠️ موديول تيليجرام مش متاح (telegram_channel.py) — اتخطى الرفع على تيليجرام.")
-                elif not tgchan.is_ready():
-                    failed_uploads += 1
-                    push("⚠️ تيليجرام مش جاهز — سجّل الدخول وأنشئ القناة من إعدادات 📡 تيليجرام. اتخطى الرفع على تيليجرام.")
-                else:
+        if enable_telegram:
+            if not tgchan:
+                failed_uploads += 1
+                push("⚠️ موديول تيليجرام مش متاح (telegram_channel.py) — اتخطى الرفع على تيليجرام.")
+            elif not tgchan.is_ready():
+                failed_uploads += 1
+                push("⚠️ تيليجرام مش جاهز — سجّل الدخول وأنشئ القناة من إعدادات 📡 تيليجرام. اتخطى الرفع على تيليجرام.")
+            else:
+                for it in ordered_items:
+                    idx0 = it["idx"]
+                    ep_n = it["ep_n"]
+                    dl_qual = it["dl_qual"]
+                    mp4_path = it["path"]
                     series_eff = (series_pick or "").strip()
                     if not series_eff or series_eff == SERIES_NEW_OPT:
                         series_eff = (series_name or "").strip()
@@ -2319,31 +2510,28 @@ def step2_approve_and_upload(
                             tgchan.upload_episode, series_eff, ep_n, mp4_path,
                             badge=f"UPLOAD · TELEGRAM [EP{ep_n} {dl_qual}]", title=f"رفع الحلقة {ep_n} ({dl_qual}) على قناة تيليجرام...",
                         )
-                        links_report.append(f"  Telegram: {tg_link}")
+                        tg_results[idx0] = tg_link
                         success_uploads += 1
                         time.sleep(tgchan.UPLOAD_GAP_SECONDS)
                     except Exception as tg_exc:
                         failed_uploads += 1
                         push(f"⚠️ فشل رفع الحلقة {ep_n} على تيليجرام: {tg_exc} — الحلقة محفوظة محلياً ومكملين.")
-            links_report.append("")
 
-        watch_text = "\n".join(watch_box_lines).strip()
-        dl_text = "\n".join(dl_box_lines).strip()
-        bulk_text = "\n".join(bulk_watch_lines + ([""] if bulk_watch_lines and bulk_dl_lines else []) + bulk_dl_lines)
+        watch_text, dl_text, rep_text, bulk_text = _rebuild_outputs()
         (Path(job_state["folder"]) / "watch_links.txt").write_text(watch_text, encoding="utf-8")
         (Path(job_state["folder"]) / "download_links.txt").write_text(dl_text, encoding="utf-8")
-        (Path(job_state["folder"]) / "links.txt").write_text("\n".join(links_report), encoding="utf-8")
+        (Path(job_state["folder"]) / "links.txt").write_text(rep_text, encoding="utf-8")
         (Path(job_state["folder"]) / "animerza_bulk.txt").write_text(bulk_text, encoding="utf-8")
         if success_uploads > 0:
             _set_state("ok")
         elif failed_uploads > 0:
             _set_state("failed")
         yield (
-            render_progress_hud(100.0, "S-PORTAL · UPLOAD COMPLETE", "اكتمل رفع السيرفرات واستخراج روابط التضمين والتحميل!", "100% Cloud Sync", job_state["folder"], mode="done"),
+            render_progress_hud(100.0, "S-PORTAL · UPLOAD COMPLETE", "اكتمل رفع السيرفرات بالتوازي سيرفر ورا التاني!", "100% Cloud Sync", job_state["folder"], mode="done"),
             "\n".join(logs[-150:]),
             gr.update(value=watch_text, visible=True),
             gr.update(value=dl_text, visible=True),
-            gr.update(value="\n".join(links_report), visible=True),
+            gr.update(value=rep_text, visible=True),
             gr.update(value=bulk_text, visible=True),
         )
     except Exception as exc:
@@ -2353,15 +2541,13 @@ def step2_approve_and_upload(
             err_hud = render_progress_hud(0.0, "S-PORTAL · ERROR", f"خطأ أثناء الرفع: {str(exc)[:100]}", "راجع السجل", "", mode="error")
         except Exception:
             err_hud = ""
-        watch_text = "\n".join(watch_box_lines).strip()
-        dl_text = "\n".join(dl_box_lines).strip()
-        bulk_text = "\n".join(bulk_watch_lines + ([""] if bulk_watch_lines and bulk_dl_lines else []) + bulk_dl_lines)
+        watch_text, dl_text, rep_text, bulk_text = _rebuild_outputs()
         yield (
             err_hud,
             "\n".join(logs[-150:]),
             watch_text,
             dl_text,
-            "\n".join(links_report),
+            rep_text,
             bulk_text,
         )
     except BaseException as exc:
@@ -3116,7 +3302,7 @@ def _build_clear_flow(cfg, demo=None):
         list_button = gr.Button("اعرض ملفات التورنت")
         picks = gr.CheckboxGroup(label="علّم على الحلقات المطلوبة", choices=[], interactive=True, elem_classes=["episode-picker"])
         picked_count = gr.Markdown("المختار: ٠ حلقات")
-        batch_size_ctrl = gr.Slider(1, 24, value=_clamp_batch_size(cfg.get("batch_size", BATCH_SIZE)), step=1, label="عدد الحلقات في الدفعة (حتى 24 حلقة في المرة — وينفع أقل)")
+        batch_size_ctrl = gr.Slider(1, 24, value=_clamp_batch_size(cfg.get("batch_size", BATCH_SIZE)), step=1, label="عدد الحلقات في الدفعة (الرفع يبدأ فور انتهاء الدفعة — الافتراضي 10، وحتى 24)")
         listed_source = gr.State("")
         download = gr.Button("حمّل وتحقق من الحلقات المختارة", variant="primary")
         status = gr.Markdown("الترجمة مش هتبدأ في الخطوة دي.")
@@ -3125,6 +3311,7 @@ def _build_clear_flow(cfg, demo=None):
         gr.HTML(_ippo_title(2,"STYLE","الترجمة والإخراج"))
         gr.Markdown("الحرق أساسي بجودة عالية. الضغط مرحلة منفصلة واختيارية بعده.")
         mirai_note = gr.Markdown("")
+        ignore_mirai_btn = gr.Button("🔄 تجاهل miraianime والترجمة من الفيديو بـ DeepSeek (لضمان مطابقة التوقيت)", size="sm")
         @gr.render(inputs=[manifest, choices])
         def render_rows(items, selections):
             for item in items or []:
@@ -3198,6 +3385,7 @@ def _build_clear_flow(cfg, demo=None):
         with gr.Row():
             concurrency = gr.Slider(1, 24, value=min(24, max(1, int(cfg.get("concurrency", 10)))), step=1, label="⚡ عدد الحلقات المتزامنة مع بعض (مقترح 10 على كرت A40 — وحتى 24)")
             nvenc_preset = gr.Dropdown([("🚀 سريع جداً · 2x أسرع (p4 - موصى به)", "p4"), ("⚖️ متوازن (p5)", "p5"), ("💎 بطيء / أقصى ضغط (p7)", "p7")], value=(cfg.get("preset", "p4") if cfg.get("preset") in ("p4","p5","p7") else "p4"), label="سرعة كرت الشاشة (NVENC)")
+            sub_offset_sec = gr.Number(value=0.0, step=0.25, label="⏱️ إزاحة إضافية للترجمة بالثواني (-2 لو متأخرة · 0 = ضبط تلقائي)")
         gr.Markdown("**إخراج جودات إضافية تلقائياً (بعد انتهاء حرق النسخة الـ 1080p):**")
         with gr.Row():
             extra_720p = gr.Checkbox(value=bool(cfg.get("extra_720p", True)), label="🎞️ استخراج جودة 720p بعد الحرق")
@@ -3214,6 +3402,7 @@ def _build_clear_flow(cfg, demo=None):
             gofile = gr.Checkbox(value=False, label="GoFile (تحميل)")
             upfiles = gr.Checkbox(value=False, label="UpFiles (تحميل + ربح)")
             tg_upload = gr.Checkbox(value=bool(tgchan and tgchan.is_ready()), label="تيليجرام (قناتك الخاصة)")
+        upload_conc = gr.Slider(1, 10, value=min(10, max(1, int(cfg.get("upload_concurrency", 5)))), step=1, label="⚡ عدد الحلقات المرفوعة بالتوازي على نفس السيرفر (يخلّص السيرفر كله قبل ما ينقل للي بعده)")
         with gr.Accordion("🔑 مفاتيح السيرفرات + استدعاء من Cloudflare Worker", open=False):
             gr.Markdown("**استدعاء المفاتيح من Cloudflare Worker (باسم مستخدم وكلمة سر):** أدخل رابط الـ Worker واليوزر والباسورد مرة واحدة لاستدعاء كل مفاتيحك على أي بود جديد.")
             with gr.Row():
@@ -3286,12 +3475,16 @@ def _build_clear_flow(cfg, demo=None):
                 m_gofile = gr.Checkbox(value=False, label="GoFile")
                 m_upfiles = gr.Checkbox(value=False, label="UpFiles (ربح)")
                 m_tg_upload = gr.Checkbox(value=bool(tgchan and tgchan.is_ready()), label="تيليجرام")
+            m_upload_conc = gr.Slider(1, 10, value=min(10, max(1, int(cfg.get("upload_concurrency", 5)))), step=1, label="⚡ عدد الحلقات المرفوعة بالتوازي على نفس السيرفر")
             upload_button = gr.Button("🚀 ارفع على السيرفرات المختارة الآن", variant="primary")
             with gr.Row():
                 watch_links_box = gr.Textbox(label="📺 روابط المشاهدة / التضمين تحت بعض", lines=8)
                 dl_links_box = gr.Textbox(label="⬇️ روابط التحميل تحت بعض", lines=8)
             animerza_bulk_box = gr.Textbox(label="📋 كتلة الإدخال الجماعي لموقع Animerza (انسخها والصقها في مدير الحلقات ← إدخال جماعي)", lines=7)
             links = gr.Textbox(label="التقرير التفصيلي الكامل", lines=5)
+        with gr.Accordion("🖥️ الرفع المحلي من متصفح البود (بورت 6080 — بديل لو الـ API وقف)", open=False):
+            desktop_6080_info = gr.Markdown(_desktop_6080_status_text())
+            desktop_6080_btn = gr.Button("🌐 افتح مجلد الحلقات + مواقع الرفع في Chrome (بورت 6080)", variant="secondary")
         with gr.Accordion("🏁 إنهاء الموسم: ضغط 3 ملفات ZIP (1080p / 720p / 480p) ورفعهم", open=False):
             gr.Markdown(
                 "لما الموسم كله يخلص، اضغط الزرار ده عشان يجمع الحلقات في **3 ملفات ZIP منفصلة** (`1080p` و`720p` و`480p`) ويرفعهم. "
@@ -3374,7 +3567,7 @@ def _build_clear_flow(cfg, demo=None):
     series.change(invalidate,outputs=[manifest,choices,next_button],queue=False)
     picks.change(invalidate,outputs=[manifest,choices,next_button])
     local_file.change(invalidate,outputs=[manifest,choices,next_button])
-    def run(items, selection, anime, provider_v, key_v, model_v, base_v, codec_v, cq_v, count_v, logo_v, selected_series, q720_v, q480_v, preset_v):
+    def run(items, selection, anime, provider_v, key_v, model_v, base_v, codec_v, cq_v, count_v, logo_v, selected_series, q720_v, q480_v, preset_v, offset_v):
         anime = anime if selected_series == SERIES_NEW_OPT else selected_series
         if not items:
             raise gr.Error("حمّل الملفات الأول.")
@@ -3385,7 +3578,7 @@ def _build_clear_flow(cfg, demo=None):
                 "Auto (سحب ترجمة MKV إن وجدت، وإلا Whisper)","large-v3",provider_v,key_v,model_v,base_v,
                 codec_v,cq_v,(preset_v or cfg.get("preset","p4")),cfg.get("x265_preset","slow"),"copy",
                 cfg.get("credit_translator",""),cfg.get("credit_typesetter",""),cfg.get("credit_encoder",""),False,
-                logo_v,cfg.get("logo_opacity",0.47),cfg.get("logo_scale",0.115),[],{},False,count_v,"grid","",items,selection,ext_quals]
+                logo_v,cfg.get("logo_opacity",0.47),cfg.get("logo_scale",0.115),[],{},False,count_v,"grid","",items,selection,ext_quals,float(offset_v or 0.0)]
         completed = False
         last_job = {}
         for result in step_batch_process(*args):
@@ -3421,6 +3614,7 @@ def _build_clear_flow(cfg, demo=None):
         gofile, gf_token,
         upfiles, upfiles_key,
         tg_upload, series, series_picker,
+        upload_conc,
     ]
     manual_upload_args = [
         job,
@@ -3433,11 +3627,12 @@ def _build_clear_flow(cfg, demo=None):
         m_gofile, gf_token,
         m_upfiles, upfiles_key,
         m_tg_upload, series, series_picker,
+        m_upload_conc,
     ]
     def auto_upload(
         job_state,
         d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
-        uf_on, uf_key, tg_v, anime, pick,
+        uf_on, uf_key, tg_v, anime, pick, u_conc_v=5,
     ):
         if not job_state or not job_state.get("files"):
             yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), "failed"
@@ -3451,7 +3646,7 @@ def _build_clear_flow(cfg, demo=None):
             for hud, log_txt, watch_txt, dl_txt, links_txt, bulk_txt in step2_approve_and_upload(
                 job_state,
                 d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
-                tg_v, anime, pick, status_box=box, enable_upfiles=uf_on, upfiles_key=uf_key,
+                tg_v, anime, pick, status_box=box, enable_upfiles=uf_on, upfiles_key=uf_key, upload_concurrency=u_conc_v,
             ):
                 yield hud, log_txt, watch_txt, dl_txt, links_txt, bulk_txt, gr.skip(), gr.skip()
         finally:
@@ -3460,21 +3655,34 @@ def _build_clear_flow(cfg, demo=None):
     def manual_upload(
         job_state,
         d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
-        uf_on, uf_key, tg_v, anime, pick,
+        uf_on, uf_key, tg_v, anime, pick, u_conc_v=5,
     ):
         box = {}
         for hud, log_txt, watch_txt, dl_txt, links_txt, bulk_txt in step2_approve_and_upload(
             job_state,
             d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
-            tg_v, anime, pick, status_box=box, enable_upfiles=uf_on, upfiles_key=uf_key,
+            tg_v, anime, pick, status_box=box, enable_upfiles=uf_on, upfiles_key=uf_key, upload_concurrency=u_conc_v,
         ):
             yield hud, log_txt, watch_txt, dl_txt, links_txt, bulk_txt, gr.skip()
         yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), box.get("state", "failed") if box.get("state") != "pending" else "failed"
+    def _ignore_mirai_all(selections):
+        out_sel = {}
+        for k, v in (selections or {}).items():
+            row = dict(v) if isinstance(v, dict) else {}
+            if row.get("source_kind") == "mirai":
+                row["mode"] = "أوتوماتيك"
+                row.pop("subtitle", None)
+                row.pop("source_kind", None)
+                row.pop("translator", None)
+            out_sel[k] = row
+        return out_sel, "✓ تم إلغاء miraianime — الحلقات هتترجم من ملف الفيديو نفسه بـ DeepSeek لتطابق التوقيت."
+
+    ignore_mirai_btn.click(_ignore_mirai_all, [choices], [choices, mirai_note], queue=False)
     extra_720p.change(save_extra_qualities_pref, [extra_720p, extra_480p], [], queue=False)
     extra_480p.change(save_extra_qualities_pref, [extra_720p, extra_480p], [], queue=False)
     concurrency.change(save_speed_prefs, [concurrency, nvenc_preset], [], queue=False)
     nvenc_preset.change(save_speed_prefs, [concurrency, nvenc_preset], [], queue=False)
-    start_event = start.click(run,[manifest,choices,series,provider,key,model,base,codec,cq,concurrency,logo_position,series_picker,extra_720p,extra_480p,nvenc_preset],
+    start_event = start.click(run,[manifest,choices,series,provider,key,model,base,codec,cq,concurrency,logo_position,series_picker,extra_720p,extra_480p,nvenc_preset,sub_offset_sec],
                 [progress,logs,preview,videos,ass,job,en_files,subtitle_group,processing_group,result_group])
     upload_event = start_event.then(auto_upload, upload_args, [progress, logs, watch_links_box, dl_links_box, links, animerza_bulk_box, processing_group, upload_status])
     if tgchan:
@@ -3482,9 +3690,13 @@ def _build_clear_flow(cfg, demo=None):
         tg_login_btn.click(fn=tgchan.ui_complete_login, inputs=[tg_code, tg_password], outputs=[tg_status])
         tg_setup_btn.click(fn=tgchan.ui_ensure_channel, inputs=[tg_channel_title], outputs=[tg_status])
         tg_setup_btn.click(fn=lambda: gr.update(value=bool(tgchan.is_ready())), outputs=[tg_upload], queue=False)
-    step2_cbs = [dood, mp4upload, uqload, streamwish, filemoon, pixeldrain, gofile, upfiles, tg_upload]
-    step4_cbs = [m_dood, m_mp4upload, m_uqload, m_streamwish, m_filemoon, m_pixeldrain, m_gofile, m_upfiles, m_tg_upload]
+    step2_cbs = [dood, mp4upload, uqload, streamwish, filemoon, pixeldrain, gofile, upfiles, tg_upload, upload_conc]
+    step4_cbs = [m_dood, m_mp4upload, m_uqload, m_streamwish, m_filemoon, m_pixeldrain, m_gofile, m_upfiles, m_tg_upload, m_upload_conc]
     start.click(lambda *vals: tuple(vals), step2_cbs, step4_cbs, queue=False)
+    upload_conc.change(save_upload_conc_pref, [upload_conc], [], queue=False)
+    m_upload_conc.change(save_upload_conc_pref, [m_upload_conc], [], queue=False)
+    job.change(_desktop_6080_status_text, [job], [desktop_6080_info], queue=False)
+    desktop_6080_btn.click(launch_desktop_6080_browser, [job], [desktop_6080_info], queue=False)
     upload_button.click(lambda: gr.update(visible=True),outputs=[processing_group],queue=False)
     upload_event2 = upload_button.click(manual_upload, manual_upload_args, [progress, logs, watch_links_box, dl_links_box, links, animerza_bulk_box, upload_status])
     batch_outputs = [manifest, choices, job, upload_status, progress, logs, preview, videos, ass, en_files, watch_links_box, dl_links_box, links, animerza_bulk_box, again,
