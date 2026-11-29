@@ -589,19 +589,19 @@ def extract_card_frame(video_path: str, frac: float = 0.5, width: int = 480) -> 
 
 
 def compute_auto_target_kbps(size_bytes: int, duration_s: float, width: int, height: int) -> int:
-    """معدل الفيديو المستهدف (kbps) عشان الناتج يطلع قريب من حجم الأصلي أو أصغر (بدون تضخم).
+    """معدل الفيديو المستهدف (kbps) بجودة عالية وحادة قريبة من الأصل (بدون تضخم مبالغ فيه).
 
-    الفيديو ≈ 85% من معدل الأصلي الإجمالي (مع ترك هامش للصوت والـ container)،
-    وبحد أقصى 2600k للـ 1080p عشان ملفات Nyaa الضخمة (1.4GB) ما تتضخمش وتفضل حادة بحجم ~500MB.
+    الفيديو ≈ 92% من معدل الأصلي الإجمالي (مع ترك هامش للصوت والـ container)،
+    وبحد أقصى 3600k للـ 1080p عشان ملفات الأنمي السريعة تطلع حادة جداً (~550–680MB).
     """
     if duration_s <= 0 or size_bytes <= 0:
         return 0
     total_bps = size_bytes * 8 / duration_s
-    video_bps = total_bps * 0.85
+    video_bps = total_bps * 0.92
     pixels = max(1, (width or 1920) * (height or 1080))
     scale = pixels / (1920 * 1080)
-    floor_kbps = max(350, int(950 * scale))
-    ceil_kbps = max(750, int(2600 * scale))
+    floor_kbps = max(500, int(1350 * scale))
+    ceil_kbps = max(1050, int(3600 * scale))
     return min(ceil_kbps, max(floor_kbps, int(video_bps // 1000)))
 
 
@@ -665,15 +665,15 @@ def burn_and_compress_native(
     def _build_v_args(eng: str) -> List[str]:
         if eng.endswith("_nvenc"):
             hevc10 = eng == "hevc_nvenc"
-            slow_two_pass = str(preset or "p4").strip().lower() in ("p6", "p7")
+            slow_two_pass = str(preset or "p5").strip().lower() in ("p5", "p6", "p7")
             if target_kbps:
-                # بدون -cq منخفض يجبر الكرت يكبر الحجم في مشاهد الأكشن — سقف مرن +15% بس
+                # سقف مرن +18% في مشاهد الأكشن مع حد qmax=32 للحفاظ على حدة الخطوط والتفاصيل
                 v = [
                     "-c:v", eng, "-preset", preset, "-rc", "vbr",
                     "-b:v", f"{target_kbps}k",
-                    "-maxrate", f"{int(target_kbps * 1.15)}k",
-                    "-bufsize", f"{int(target_kbps * 1.5)}k",
-                    "-qmin", "18", "-qmax", "38",
+                    "-maxrate", f"{int(target_kbps * 1.18)}k",
+                    "-bufsize", f"{int(target_kbps * 1.6)}k",
+                    "-qmin", "16", "-qmax", "32",
                     "-spatial-aq", "1", "-temporal-aq", "1",
                     "-pix_fmt", "p010le" if hevc10 else "yuv420p",
                 ]
@@ -957,16 +957,16 @@ def transcode_burned_variant(
 
     tmp_out = out.with_name(f"{out.stem}.transcoding.{time.time_ns()}.mp4")
     fast_codec = "h264_nvenc" if str(codec).endswith("_nvenc") and _has_nvenc("h264_nvenc") else codec
-    fast_preset = "p3" if str(fast_codec).endswith("_nvenc") else preset
+    fast_preset = "p5" if str(fast_codec).endswith("_nvenc") else preset
     try:
-        base_kbps = int((src.stat().st_size * 8 / max(1.0, src_dur)) * 0.85 // 1000) if src_dur > 0 else 2000
+        base_kbps = int((src.stat().st_size * 8 / max(1.0, src_dur)) * 0.92 // 1000) if src_dur > 0 else 2800
     except Exception:
-        base_kbps = 2000
+        base_kbps = 2800
     if int(target_height) <= 480:
-        v_target = max(350, min(680, int(base_kbps * 0.27)))
-        v_audio = "96k"
+        v_target = max(500, min(900, int(base_kbps * 0.34)))
+        v_audio = "112k"
     else:
-        v_target = max(600, min(1300, int(base_kbps * 0.50)))
+        v_target = max(950, min(1700, int(base_kbps * 0.56)))
         v_audio = "128k"
     if log_cb:
         log_cb(f"🎞️ إنشاء نسخة {target_height}p ({v_target}k · {fast_codec}/{fast_preset}) من {src.name}...")
@@ -1639,7 +1639,7 @@ def clean_torrent_title(raw: str) -> Dict[str, Any]:
     if season is not None and episode is not None:
         tail = f"S{season:02d}E{episode:02d}"
     elif episode is not None:
-        tail = f"EP{episode:02d}"
+        tail = f"EP{episode}"
     elif season is not None:
         tail = f"S{season:02d}"
     else:

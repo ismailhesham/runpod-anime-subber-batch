@@ -367,6 +367,8 @@ def load_settings() -> Dict:
         "pixeldrain_api_key": os.environ.get("PIXELDRAIN_API_KEY", ""),
         "gofile_api_token": os.environ.get("GOFILE_API_TOKEN", ""),
         "upfiles_api_key": os.environ.get("UPFILES_API_KEY", ""),
+        "telegram_bot_token": os.environ.get("TELEGRAM_BOT_TOKEN", ""),
+        "telegram_chat_id": os.environ.get("TELEGRAM_CHAT_ID", ""),
         "cf_vault_url": os.environ.get("CF_VAULT_URL", "https://animerza.marway831.workers.dev"),
         "cf_vault_user": os.environ.get("CF_VAULT_USER", ""),
         "cf_vault_pass": os.environ.get("CF_VAULT_PASS", ""),
@@ -374,12 +376,13 @@ def load_settings() -> Dict:
         "extra_720p": True,
         "extra_480p": True,
         "codec": "h264_nvenc",
-        "preset": "p4",
+        "preset": "p5",
         "x265_preset": "slow",
-        "cq": 27,
+        "cq": 23,
         "audio_bitrate": "copy",
         "concurrency": 10,
         "upload_concurrency": 5,
+        "hosts": {},
         "queue_layout": "grid",
         "credit_translator": "",
         "credit_typesetter": "",
@@ -399,6 +402,15 @@ def load_settings() -> Dict:
         defaults["llm_model"] = "deepseek-flash"
     # الكوديك بقى ثابت H.264 بكرت الشاشة (مفيش اختيار في الواجهة)
     defaults["codec"] = "h264_nvenc"
+    if tgchan:
+        try:
+            _bcfg = tgchan.bot_load_config()
+            if not defaults.get("telegram_bot_token") and _bcfg.get("bot_token"):
+                defaults["telegram_bot_token"] = _bcfg["bot_token"]
+            if not defaults.get("telegram_chat_id") and _bcfg.get("chat_id"):
+                defaults["telegram_chat_id"] = _bcfg["chat_id"]
+        except Exception:
+            pass
     return defaults
 
 
@@ -408,6 +420,8 @@ def save_upload_keys(
     sw_key_v: str, fm_key_v: str, px_key_v: str, gf_tok_v: str,
     deepseek_key_v: str = "",
     upfiles_key_v: str = "",
+    tg_bot_token_v: str = "",
+    tg_bot_chat_id_v: str = "",
 ) -> str:
     cur: Dict[str, Any] = {}
     if SETTINGS_FILE.is_file():
@@ -417,6 +431,10 @@ def save_upload_keys(
             cur = {}
     cur["dood_mirror"] = (dood_mirror_v or "").strip() or "https://playmogo.com"
     cur["uqload_domain"] = (uq_dom_v or "").strip() or "https://uqload.cx"
+    if (tg_bot_token_v or "").strip():
+        cur["telegram_bot_token"] = tg_bot_token_v.strip()
+    if (tg_bot_chat_id_v or "").strip():
+        cur["telegram_chat_id"] = tg_bot_chat_id_v.strip()
     SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
     SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
     secrets_payload = {
@@ -428,10 +446,17 @@ def save_upload_keys(
         "PIXELDRAIN_API_KEY": px_key_v,
         "GOFILE_API_TOKEN": gf_tok_v,
         "UPFILES_API_KEY": upfiles_key_v,
+        "TELEGRAM_BOT_TOKEN": tg_bot_token_v,
+        "TELEGRAM_CHAT_ID": tg_bot_chat_id_v,
     }
     if (deepseek_key_v or "").strip():
         secrets_payload["DEEPSEEK_API_KEY"] = deepseek_key_v
     _persist_secrets(secrets_payload)
+    if tgchan and (tg_bot_token_v or "").strip():
+        try:
+            tgchan.bot_save_config(tg_bot_token_v, tg_bot_chat_id_v)
+        except Exception:
+            pass
     return "✅ تم حفظ جميع المفاتيح والدومينات محلياً في /workspace/subber_secrets.json."
 
 
@@ -484,6 +509,8 @@ def _recall_tuple(msg: str):
         c.get("gofile_api_token", ""),
         c.get("api_key", ""),
         c.get("upfiles_api_key", ""),
+        c.get("telegram_bot_token", ""),
+        c.get("telegram_chat_id", ""),
         c.get("cf_vault_url", "https://animerza.marway831.workers.dev"),
         c.get("cf_vault_user", ""),
         c.get("cf_vault_pass", ""),
@@ -507,7 +534,7 @@ def recall_all_keys():
     found_n = sum(1 for k in (
         c.get("dood_api_key", ""), c.get("mp4upload_api_key", ""), c.get("uqload_api_key", ""),
         c.get("streamwish_api_key", ""), c.get("filemoon_api_key", ""), c.get("pixeldrain_api_key", ""),
-        c.get("gofile_api_token", ""), c.get("api_key", ""),
+        c.get("gofile_api_token", ""), c.get("api_key", ""), c.get("telegram_bot_token", ""),
     ) if str(k or "").strip())
     msg = f"✅ تم استدعاء {found_n} مفاتيح تلقائياً من الذاكرة الدائمة / متغيرات البيئة." if found_n else "ℹ️ مفيش مفاتيح محفوظة لسه — اكتب رابط Cloudflare Worker + اليوزر والباسورد ودوس استدعاء، أو اكتب مفاتيحك واحفظها."
     return _recall_tuple(msg)
@@ -538,6 +565,8 @@ def cf_vault_pull(vault_url: str, vault_user: str, vault_pass: str):
             clean.get("GOFILE_API_TOKEN", cur_s.get("gofile_api_token", "")),
             clean.get("DEEPSEEK_API_KEY", cur_s.get("api_key", "")),
             clean.get("UPFILES_API_KEY", cur_s.get("upfiles_api_key", "")),
+            clean.get("TELEGRAM_BOT_TOKEN", cur_s.get("telegram_bot_token", "")),
+            clean.get("TELEGRAM_CHAT_ID", cur_s.get("telegram_chat_id", "")),
         )
         return _recall_tuple(f"☁️✅ تم استدعاء {len(keys)} مفتاح من Cloudflare Worker بنجاح وحفظها على البود!")
     except Exception as exc:
@@ -548,9 +577,10 @@ def cf_vault_push(
     vault_url: str, vault_user: str, vault_pass: str,
     dood_k: str, dood_m: str, mp4_k: str, uq_k: str, uq_d: str,
     sw_k: str, fm_k: str, px_k: str, gf_t: str, ds_k: str, uf_k: str = "",
+    tg_bt: str = "", tg_cid: str = "",
 ) -> str:
     try:
-        save_upload_keys(dood_k, dood_m, mp4_k, uq_k, uq_d, sw_k, fm_k, px_k, gf_t, ds_k, uf_k)
+        save_upload_keys(dood_k, dood_m, mp4_k, uq_k, uq_d, sw_k, fm_k, px_k, gf_t, ds_k, uf_k, tg_bt, tg_cid)
         _persist_secrets({"CF_VAULT_URL": vault_url, "CF_VAULT_USER": vault_user, "CF_VAULT_PASS": vault_pass})
         c = load_settings()
         payload_keys = {
@@ -565,6 +595,8 @@ def cf_vault_push(
             "PIXELDRAIN_API_KEY": c.get("pixeldrain_api_key", ""),
             "GOFILE_API_TOKEN": c.get("gofile_api_token", ""),
             "UPFILES_API_KEY": c.get("upfiles_api_key", ""),
+            "TELEGRAM_BOT_TOKEN": c.get("telegram_bot_token", ""),
+            "TELEGRAM_CHAT_ID": c.get("telegram_chat_id", ""),
         }
         payload_keys = {k: str(v).strip() for k, v in payload_keys.items() if str(v or "").strip()}
         res = _cf_vault_call(vault_url, vault_user, vault_pass, "set", keys=payload_keys)
@@ -583,21 +615,22 @@ def import_secrets_json(file_obj):
         payload = {str(k).strip(): str(v).strip() for k, v in raw.items() if isinstance(v, str) and v.strip()}
         if payload:
             _persist_secrets(payload)
-            if payload.get("DOOD_MIRROR") or payload.get("UQLOAD_DOMAIN"):
-                cur_s = load_settings()
-                save_upload_keys(
-                    payload.get("DOODSTREAM_API_KEY", ""),
-                    payload.get("DOOD_MIRROR", cur_s.get("dood_mirror", "https://playmogo.com")),
-                    payload.get("MP4UPLOAD_API_KEY", ""),
-                    payload.get("UQLOAD_API_KEY", ""),
-                    payload.get("UQLOAD_DOMAIN", cur_s.get("uqload_domain", "https://uqload.cx")),
-                    payload.get("STREAMWISH_API_KEY", ""),
-                    payload.get("FILEMOON_API_KEY", ""),
-                    payload.get("PIXELDRAIN_API_KEY", ""),
-                    payload.get("GOFILE_API_TOKEN", ""),
-                    payload.get("DEEPSEEK_API_KEY", ""),
-                    payload.get("UPFILES_API_KEY", ""),
-                )
+            cur_s = load_settings()
+            save_upload_keys(
+                payload.get("DOODSTREAM_API_KEY", cur_s.get("dood_api_key", "")),
+                payload.get("DOOD_MIRROR", cur_s.get("dood_mirror", "https://playmogo.com")),
+                payload.get("MP4UPLOAD_API_KEY", cur_s.get("mp4upload_api_key", "")),
+                payload.get("UQLOAD_API_KEY", cur_s.get("uqload_api_key", "")),
+                payload.get("UQLOAD_DOMAIN", cur_s.get("uqload_domain", "https://uqload.cx")),
+                payload.get("STREAMWISH_API_KEY", cur_s.get("streamwish_api_key", "")),
+                payload.get("FILEMOON_API_KEY", cur_s.get("filemoon_api_key", "")),
+                payload.get("PIXELDRAIN_API_KEY", cur_s.get("pixeldrain_api_key", "")),
+                payload.get("GOFILE_API_TOKEN", cur_s.get("gofile_api_token", "")),
+                payload.get("DEEPSEEK_API_KEY", cur_s.get("api_key", "")),
+                payload.get("UPFILES_API_KEY", cur_s.get("upfiles_api_key", "")),
+                payload.get("TELEGRAM_BOT_TOKEN", cur_s.get("telegram_bot_token", "")),
+                payload.get("TELEGRAM_CHAT_ID", cur_s.get("telegram_chat_id", "")),
+            )
         return _recall_tuple("✅ تم استيراد وحفظ كل المفاتيح من الملف بنجاح!")
     except Exception as exc:
         return _recall_tuple(f"❌ فشل استيراد الملف: {exc}")
@@ -606,8 +639,9 @@ def import_secrets_json(file_obj):
 def export_secrets_package(
     dood_k: str, dood_m: str, mp4_k: str, uq_k: str, uq_d: str,
     sw_k: str, fm_k: str, px_k: str, gf_t: str, ds_k: str, uf_k: str = "",
+    tg_bt: str = "", tg_cid: str = "",
 ):
-    save_upload_keys(dood_k, dood_m, mp4_k, uq_k, uq_d, sw_k, fm_k, px_k, gf_t, ds_k, uf_k)
+    save_upload_keys(dood_k, dood_m, mp4_k, uq_k, uq_d, sw_k, fm_k, px_k, gf_t, ds_k, uf_k, tg_bt, tg_cid)
     c = load_settings()
     env_pairs = [
         ("DEEPSEEK_API_KEY", c.get("api_key", "")),
@@ -621,6 +655,8 @@ def export_secrets_package(
         ("PIXELDRAIN_API_KEY", c.get("pixeldrain_api_key", "")),
         ("GOFILE_API_TOKEN", c.get("gofile_api_token", "")),
         ("UPFILES_API_KEY", c.get("upfiles_api_key", "")),
+        ("TELEGRAM_BOT_TOKEN", c.get("telegram_bot_token", "")),
+        ("TELEGRAM_CHAT_ID", c.get("telegram_chat_id", "")),
     ]
     env_txt = "\n".join(f"{k}={v}" for k, v in env_pairs if str(v or "").strip())
     export_path = _SECRETS_FILE if _SECRETS_FILE.is_file() else _LOCAL_SECRETS_FILE
@@ -683,6 +719,31 @@ def save_upload_conc_pref(val) -> None:
         if SETTINGS_FILE.is_file():
             cur = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         cur["upload_concurrency"] = uconc
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def save_hosts_pref(
+    d_on: bool, m_on: bool, u_on: bool, s_on: bool, f_on: bool,
+    p_on: bool, g_on: bool, uf_on: bool, tg_bot_on: bool,
+) -> None:
+    try:
+        cur: Dict[str, Any] = {}
+        if SETTINGS_FILE.is_file():
+            cur = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        cur["hosts"] = {
+            "dood": bool(d_on),
+            "mp4upload": bool(m_on),
+            "uqload": bool(u_on),
+            "streamwish": bool(s_on),
+            "filemoon": bool(f_on),
+            "pixeldrain": bool(p_on),
+            "gofile": bool(g_on),
+            "upfiles": bool(uf_on),
+            "tg_bot": bool(tg_bot_on),
+        }
         SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
         SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
@@ -761,7 +822,7 @@ def step_save_manual_sub(series_name_val: str, ep_num, file_obj) -> str:
         series_safe_m = _safe_name((series_name_val or "").strip() or "Anime_Season")
         d = RAW_CACHE_ROOT / "_manual_subs" / series_safe_m
         d.mkdir(parents=True, exist_ok=True)
-        dest = d / f"EP{gi:03d}{ext}"
+        dest = d / f"EP{gi}{ext}"
         shutil.copy2(src_path, str(dest))
         return f"✅ ملف الحلقة {gi} محفوظ ({dest.name}) — الأداة هتلقطه وتكمّل لوحدها لو شغالة."
     except Exception as exc:
@@ -904,7 +965,7 @@ def _verify_wizard_video(path: Path, expected_size: int = 0) -> None:
         raise ValueError(f"ملف الفيديو غير قابل للقراءة: {path.name}")
 
 
-def step_download_wizard(batch_links, picks, file_map, series_name, series_pick, progress=gr.Progress()):
+def step_download_wizard(batch_links, picks, file_map, series_name, series_pick, progress=gr.Progress(), start_ep_offset: int = 0):
     """Download only. Never translate or burn, and never unlock a partial batch."""
     logs = []
     def log(message):
@@ -950,7 +1011,10 @@ def step_download_wizard(batch_links, picks, file_map, series_name, series_pick,
         if not manifest:
             raise ValueError("مفيش حلقات مختارة أو ملفات فيديو جاهزة.")
         manifest.sort(key=lambda item: episode_sort_key(Path(item["path"])))
-        for item in manifest:
+        for idx_m, item in enumerate(manifest, 1):
+            epn_m = extract_episode_number(Path(item["path"]).name)
+            ep_real = int(epn_m) if epn_m is not None else (int(start_ep_offset or 0) + idx_m)
+            item["ep_label"] = f"EP{ep_real}"
             item["source_input"] = batch_links
             item["picks"] = sorted(picks or [])
         yield manifest, {}, gr.update(interactive=True), f"✓ اتأكدنا من {len(manifest)} ملف فيديو. اضغط التالي لملفات الترجمة.", gr.update(interactive=True)
@@ -1274,9 +1338,16 @@ def step_batch_process(
 
         def _label_of(gi: int) -> str:
             try:
-                return _path_to_label.get(str(all_eps[gi - 1].resolve()), f"EP{gi:03d}")
+                vp = all_eps[gi - 1]
+                resolved = str(vp.resolve())
+                if resolved in _path_to_label:
+                    return _path_to_label[resolved]
+                epn = extract_episode_number(vp.name)
+                if epn is not None:
+                    return f"EP{int(epn)}"
+                return f"EP{gi}"
             except Exception:
-                return f"EP{gi:03d}"
+                return f"EP{gi}"
 
         def _label_shared(lbl: str) -> bool:
             return list(_path_to_label.values()).count(lbl) > 1
@@ -1328,7 +1399,10 @@ def step_batch_process(
             except Exception:
                 pass
         _q_folder = f".{next(iter(_res_set))}" if len(_res_set) == 1 and next(iter(_res_set)) else ""
-        branded_folder = f"{series_dot}.EP1-{total}{_q_folder}.{BRAND_TAG}"
+        _first_n = _ep_num_of(1, _label_of(1))
+        _last_n = _ep_num_of(total, _label_of(total))
+        _ep_span = f"EP{_first_n}-{_last_n}" if total > 1 else f"EP{_first_n}"
+        branded_folder = f"{series_dot}.{_ep_span}{_q_folder}.{BRAND_TAG}"
         if downloaded_manifest is not None:
             identity = [{"flow": (downloaded_manifest[0].get("flow", "batch")), "path": str(path.resolve()), "size": path.stat().st_size,
                          "subtitle": (subtitle_choices or {}).get(str(path.resolve()), {}),
@@ -1361,7 +1435,7 @@ def step_batch_process(
             part = (global_i - 1) // 35 + 1
             lo = (part - 1) * 35 + 1
             hi = min(part * 35, total)
-            d = series_root / f"Part {part:02d} (EP{lo:03d}-{hi:03d})"
+            d = series_root / f"Part {part:02d} (EP{lo}-{hi})"
             d.mkdir(parents=True, exist_ok=True)
             return d
 
@@ -1468,7 +1542,7 @@ def step_batch_process(
                 if 1 <= _g <= total:
                     manual_set.add(_g)
         if manual_set:
-            push(f"✍️ ترجمة يدوية للحلقات: {', '.join(f'EP{g:03d}' for g in sorted(manual_set))} — الباقي ترجمة تلقائية. ارفع الملفات من قسم ✍️ الترجمة اليدوية.")
+            push(f"✍️ ترجمة يدوية للحلقات: {', '.join(f'EP{g}' for g in sorted(manual_set))} — الباقي ترجمة تلقائية. ارفع الملفات من قسم ✍️ الترجمة اليدوية.")
 
         manual_dir = RAW_CACHE_ROOT / "_manual_subs" / series_safe
 
@@ -1498,10 +1572,13 @@ def step_batch_process(
             target: Optional[Path] = Path(selected_sub) if selected_sub else None
             last_ping = 0.0
             while target is None:
-                for ext in (".srt", ".ass"):
-                    cand = manual_dir / f"{ep_label_m}{ext}"
-                    if cand.is_file() and cand.stat().st_size > 10:
-                        target = cand
+                for base_n in (ep_label_m, f"EP{gi_m}", f"EP{gi_m:03d}"):
+                    for ext in (".srt", ".ass"):
+                        cand = manual_dir / f"{base_n}{ext}"
+                        if cand.is_file() and cand.stat().st_size > 10:
+                            target = cand
+                            break
+                    if target is not None:
                         break
                 if target is None:
                     if time.monotonic() - last_ping >= 60:
@@ -2148,6 +2225,7 @@ def step2_approve_and_upload(
     status_box: Optional[Dict] = None,
     enable_upfiles: bool = False, upfiles_key: str = "",
     upload_concurrency: int = 5,
+    send_tg_bot: bool = True, tg_bot_token: str = "", tg_bot_chat_id: str = "",
 ):
     def _set_state(value: str) -> None:
         if status_box is not None:
@@ -2330,13 +2408,11 @@ def step2_approve_and_upload(
         rep_lines: List[str] = [f"📁 مسار الحفظ المحلي على RunPod:\n  {job_state['folder']}\n"]
         host_order = [name for name, on, _ in host_specs if on]
 
+        # التقرير التفصيلي بالترتيب (حلقة -> جودة -> سيرفرات)
         for it in ordered_items:
             idx0 = it["idx"]
             ep_n = it["ep_n"]
-            srv_qual = it["srv_qual"]
             dl_qual = it["dl_qual"]
-            ep_w: List[str] = []
-            ep_d: List[str] = []
             ep_rep: List[str] = []
             res_map = host_results.get(idx0, {})
             for h_name in host_order:
@@ -2348,25 +2424,60 @@ def step2_approve_and_upload(
                     continue
                 if r.get("embed_url"):
                     ep_rep.append(f"  {h_name} Embed: {r['embed_url']}")
-                    ep_w.append(f"{h_name} ({srv_qual}): {r['embed_url']}")
-                    bw_lines.append(f"{ep_n} | {h_name} | {srv_qual} | {r['embed_url']}")
                 if r.get("download_url"):
                     ep_rep.append(f"  {h_name} Download: {r['download_url']}")
-                    ep_d.append(f"{h_name} ({dl_qual}): {r['download_url']}")
-                    bd_lines.append(f"[DL] {ep_n} | {h_name} | {dl_qual} | مترجم | {r['download_url']}")
             if idx0 in tg_results:
                 ep_rep.append(f"  Telegram: {tg_results[idx0]}")
             if ep_rep:
                 rep_lines.append(f"=== حلقة {ep_n} [{dl_qual}] ({it['name']}) ===")
                 rep_lines.extend(ep_rep)
                 rep_lines.append("")
-            if ep_w:
-                w_lines.append(f"--- الحلقة {ep_n} [{dl_qual}] ---")
-                w_lines.extend(ep_w)
+
+        # روابط المشاهدة والتحميل وكتلة Animerza: مجمّعة بالجودة (1080p كلها تحت بعض -> 720p -> 480p) ومترتبة بالحلقات جوه كل جودة
+        qual_order: List[str] = []
+        for q_pref in ("2160p", "1080p", "720p", "480p"):
+            if any(it["dl_qual"] == q_pref for it in ordered_items):
+                qual_order.append(q_pref)
+        for it in ordered_items:
+            if it["dl_qual"] not in qual_order:
+                qual_order.append(it["dl_qual"])
+
+        for q_cur in qual_order:
+            q_items = sorted(
+                [it for it in ordered_items if it["dl_qual"] == q_cur],
+                key=lambda x: (x["ep_n"], x["idx"]),
+            )
+            q_w_blocks: List[str] = []
+            q_d_blocks: List[str] = []
+            for it in q_items:
+                idx0 = it["idx"]
+                ep_n = it["ep_n"]
+                srv_qual = it["srv_qual"]
+                dl_qual = it["dl_qual"]
+                res_map = host_results.get(idx0, {})
+                ep_w: List[str] = []
+                ep_d: List[str] = []
+                for h_name in host_order:
+                    r = res_map.get(h_name)
+                    if not r or r.get("error"):
+                        continue
+                    if r.get("embed_url"):
+                        ep_w.append(f"  {h_name}: {r['embed_url']}")
+                        bw_lines.append(f"{ep_n} | {h_name} | {srv_qual} | {r['embed_url']}")
+                    if r.get("download_url"):
+                        ep_d.append(f"  {h_name}: {r['download_url']}")
+                        bd_lines.append(f"[DL] {ep_n} | {h_name} | {dl_qual} | مترجم | {r['download_url']}")
+                if ep_w:
+                    q_w_blocks.append(f"الحلقة {ep_n}:\n" + "\n".join(ep_w))
+                if ep_d:
+                    q_d_blocks.append(f"الحلقة {ep_n}:\n" + "\n".join(ep_d))
+            if q_w_blocks:
+                w_lines.append(f"═══ 📺 روابط المشاهدة — {q_cur} ═══")
+                w_lines.extend(q_w_blocks)
                 w_lines.append("")
-            if ep_d:
-                d_lines.append(f"--- الحلقة {ep_n} [{dl_qual}] ---")
-                d_lines.extend(ep_d)
+            if q_d_blocks:
+                d_lines.append(f"═══ ⬇️ روابط التحميل — {q_cur} ═══")
+                d_lines.extend(q_d_blocks)
                 d_lines.append("")
 
         w_txt = "\n".join(w_lines).strip()
@@ -2518,10 +2629,32 @@ def step2_approve_and_upload(
                         push(f"⚠️ فشل رفع الحلقة {ep_n} على تيليجرام: {tg_exc} — الحلقة محفوظة محلياً ومكملين.")
 
         watch_text, dl_text, rep_text, bulk_text = _rebuild_outputs()
-        (Path(job_state["folder"]) / "watch_links.txt").write_text(watch_text, encoding="utf-8")
-        (Path(job_state["folder"]) / "download_links.txt").write_text(dl_text, encoding="utf-8")
-        (Path(job_state["folder"]) / "links.txt").write_text(rep_text, encoding="utf-8")
-        (Path(job_state["folder"]) / "animerza_bulk.txt").write_text(bulk_text, encoding="utf-8")
+        out_dir_p = Path(job_state["folder"])
+        (out_dir_p / "watch_links.txt").write_text(watch_text, encoding="utf-8")
+        (out_dir_p / "download_links.txt").write_text(dl_text, encoding="utf-8")
+        (out_dir_p / "links.txt").write_text(rep_text, encoding="utf-8")
+        (out_dir_p / "animerza_bulk.txt").write_text(bulk_text, encoding="utf-8")
+
+        if tgchan and send_tg_bot:
+            _bt = (tg_bot_token or "").strip()
+            _bc = (tg_bot_chat_id or "").strip()
+            _bot_ok = bool(_bt and _bc) or tgchan.bot_is_ready()
+            if _bot_ok and (watch_text or dl_text):
+                try:
+                    _ep_nums = sorted({int(it["ep_n"]) for it in ordered_items})
+                    _ep_span_t = f"EP{_ep_nums[0]}-EP{_ep_nums[-1]}" if len(_ep_nums) > 1 else (f"EP{_ep_nums[0]}" if _ep_nums else "")
+                    _s_label = (series_pick if series_pick and series_pick != SERIES_NEW_OPT else series_name) or out_dir_p.name
+                    _msg_parts = [f"🎬 {_s_label} ({_ep_span_t}) — الدفعة خلصت ✅"]
+                    if watch_text:
+                        _msg_parts.append(watch_text)
+                    if dl_text:
+                        _msg_parts.append(dl_text)
+                    tgchan.bot_send_text("\n\n".join(_msg_parts), token=_bt, chat_id=_bc)
+                    if bulk_text.strip():
+                        tgchan.bot_send_document(str(out_dir_p / "animerza_bulk.txt"), caption=f"📋 كتلة Animerza — {_s_label} ({_ep_span_t})", token=_bt, chat_id=_bc)
+                    push("🤖✅ تم إرسال روابط المشاهدة والتحميل (1080p ← 720p ← 480p) + ملف Bulk إلى بوت تيليجرام!")
+                except Exception as bot_exc:
+                    push(f"⚠️ تعذر إرسال الروابط إلى بوت تيليجرام: {bot_exc}")
         if success_uploads > 0:
             _set_state("ok")
         elif failed_uploads > 0:
@@ -3243,7 +3376,7 @@ def _mirai_prefetch(items, choices):
         except Exception:
             ok = False
         if not ok:
-            missing.append(f"EP{ep:03d}")
+            missing.append(f"EP{ep}")
             continue
         src = Path(res["path"])
         dest_dir = RAW_CACHE_ROOT / "_wizard_subs" / hashlib.sha256(item["path"].encode()).hexdigest()
@@ -3253,7 +3386,7 @@ def _mirai_prefetch(items, choices):
         entry.update({"mode": "ترجمة يدوية", "subtitle": str(dest), "source_kind": "mirai",
                       "translator": res.get("translator", ""), "mirai_file": str(src)})
         updated[item["path"]] = entry
-        found.append(f"EP{ep:03d}")
+        found.append(f"EP{ep}")
     lines = []
     if found:
         lines.append("✓ ترجمة جاهزة من miraianime لـ " + "، ".join(found) + ". هتتحرق بستايلنا من غير DeepSeek.")
@@ -3304,7 +3437,28 @@ def _build_clear_flow(cfg, demo=None):
         picked_count = gr.Markdown("المختار: ٠ حلقات")
         batch_size_ctrl = gr.Slider(1, 24, value=_clamp_batch_size(cfg.get("batch_size", BATCH_SIZE)), step=1, label="عدد الحلقات في الدفعة (الرفع يبدأ فور انتهاء الدفعة — الافتراضي 10، وحتى 24)")
         listed_source = gr.State("")
-        download = gr.Button("حمّل وتحقق من الحلقات المختارة", variant="primary")
+        _saved_hosts = cfg.get("hosts") or {}
+        _host_choices = ["Dood / Playmogo", "Mp4upload", "Streamwish", "Filemoon", "Pixeldrain", "GoFile", "UpFiles", "Uqload"]
+        _host_key_pairs = [
+            ("Dood / Playmogo", "dood"),
+            ("Mp4upload", "mp4upload"),
+            ("Streamwish", "streamwish"),
+            ("Filemoon", "filemoon"),
+            ("Pixeldrain", "pixeldrain"),
+            ("GoFile", "gofile"),
+            ("UpFiles", "upfiles"),
+            ("Uqload", "uqload"),
+        ]
+        _default_ap_hosts = [lbl for lbl, hk in _host_key_pairs if _saved_hosts.get(hk, hk in ("dood", "mp4upload"))]
+        with gr.Accordion("🤖 خيارات الوضع الآلي الكامل (Auto-Pilot): السيرفرات والبوت وZIP", open=False):
+            gr.Markdown("علّم على السيرفرات اللي عايز ترفع عليها أوتوماتيك في كل الدفعات (بتتزامن مع الخطوة 2):")
+            ap_hosts = gr.CheckboxGroup(choices=_host_choices, value=_default_ap_hosts, label="سيرفرات الرفع التلقائي")
+            with gr.Row():
+                ap_send_bot = gr.Checkbox(value=True, label="🤖 ابعت الروابط للبوت (1080 ← 720 ← 480) بعد كل دفعة")
+                ap_pack_zip = gr.Checkbox(value=True, label="🏁 في نهاية الموسم: اجمع 3 ملفات ZIP وارفعهم")
+        with gr.Row():
+            download = gr.Button("حمّل وتحقق من الحلقات المختارة (تحكم يدوي)", variant="secondary")
+            autopilot_btn = gr.Button("🤖 تشغيل آلي بالكامل للموسم (كل الدفعات ← حرق ← رفع ← بوت)", variant="primary")
         status = gr.Markdown("الترجمة مش هتبدأ في الخطوة دي.")
         next_button = gr.Button("التالي: الترجمة ←", interactive=False)
     with gr.Column(visible=False, elem_classes=["ippo-step-card","arena-card","ippo-s2"]) as subtitle_group:
@@ -3383,8 +3537,8 @@ def _build_clear_flow(cfg, demo=None):
             cq = gr.State(23)  # CQ للجودات الإضافية (720p/480p) بس
             logo_position = gr.Dropdown([("أعلى اليمين","top-right"),("أعلى الشمال","top-left"),("أسفل اليمين","bottom-right"),("أسفل الشمال","bottom-left")],value=cfg.get("logo_position","top-right"),label="مكان اللوجو")
         with gr.Row():
-            concurrency = gr.Slider(1, 24, value=min(24, max(1, int(cfg.get("concurrency", 10)))), step=1, label="⚡ عدد الحلقات المتزامنة مع بعض (مقترح 10 على كرت A40 — وحتى 24)")
-            nvenc_preset = gr.Dropdown([("🚀 سريع جداً · 2x أسرع (p4 - موصى به)", "p4"), ("⚖️ متوازن (p5)", "p5"), ("💎 بطيء / أقصى ضغط (p7)", "p7")], value=(cfg.get("preset", "p4") if cfg.get("preset") in ("p4","p5","p7") else "p4"), label="سرعة كرت الشاشة (NVENC)")
+            concurrency = gr.Slider(1, 24, value=min(24, max(1, int(cfg.get("concurrency", 10)))), step=1, label="⚡ عدد الحلقات المتزامنة مع بعض (مقترح 10 — وحتى 24)")
+            nvenc_preset = gr.Dropdown([("⚖️ متوازن وجودة عالية (p5 - موصى به)", "p5"), ("🚀 سريع جداً (p4)", "p4"), ("💎 بطيء / أقصى جودة وضغط (p7)", "p7")], value=(cfg.get("preset", "p5") if cfg.get("preset") in ("p4","p5","p7") else "p5"), label="سرعة وجودة كرت الشاشة (NVENC)")
             sub_offset_sec = gr.Number(value=0.0, step=0.25, label="⏱️ إزاحة إضافية للترجمة بالثواني (-2 لو متأخرة · 0 = ضبط تلقائي)")
         gr.Markdown("**إخراج جودات إضافية تلقائياً (بعد انتهاء حرق النسخة الـ 1080p):**")
         with gr.Row():
@@ -3392,16 +3546,17 @@ def _build_clear_flow(cfg, demo=None):
             extra_480p = gr.Checkbox(value=bool(cfg.get("extra_480p", True)), label="📱 استخراج جودة 480p بعد الحرق")
         gr.Markdown("**الرفع التلقائي على السيرفرات:** علّم على السيرفرات اللي عايز ترفع عليها وتستخرج روابط التضمين والتحميل تلقائياً بعد الحرق:")
         with gr.Row():
-            dood = gr.Checkbox(value=False, label="Dood / Playmogo")
-            mp4upload = gr.Checkbox(value=False, label="Mp4upload")
-            uqload = gr.Checkbox(value=False, label="Uqload")
-            streamwish = gr.Checkbox(value=False, label="Streamwish")
+            dood = gr.Checkbox(value=bool(_saved_hosts.get("dood", True)), label="Dood / Playmogo")
+            mp4upload = gr.Checkbox(value=bool(_saved_hosts.get("mp4upload", True)), label="Mp4upload")
+            uqload = gr.Checkbox(value=bool(_saved_hosts.get("uqload", False)), label="Uqload")
+            streamwish = gr.Checkbox(value=bool(_saved_hosts.get("streamwish", False)), label="Streamwish")
         with gr.Row():
-            filemoon = gr.Checkbox(value=False, label="Filemoon")
-            pixeldrain = gr.Checkbox(value=False, label="Pixeldrain (مباشر)")
-            gofile = gr.Checkbox(value=False, label="GoFile (تحميل)")
-            upfiles = gr.Checkbox(value=False, label="UpFiles (تحميل + ربح)")
-            tg_upload = gr.Checkbox(value=bool(tgchan and tgchan.is_ready()), label="تيليجرام (قناتك الخاصة)")
+            filemoon = gr.Checkbox(value=bool(_saved_hosts.get("filemoon", False)), label="Filemoon")
+            pixeldrain = gr.Checkbox(value=bool(_saved_hosts.get("pixeldrain", False)), label="Pixeldrain (مباشر)")
+            gofile = gr.Checkbox(value=bool(_saved_hosts.get("gofile", False)), label="GoFile (تحميل)")
+            upfiles = gr.Checkbox(value=bool(_saved_hosts.get("upfiles", False)), label="UpFiles (تحميل + ربح)")
+            tg_bot_send = gr.Checkbox(value=bool(_saved_hosts.get("tg_bot", True)), label="🤖 إرسال الروابط للبوت (بدون أكواد)")
+            tg_upload = gr.Checkbox(value=bool(tgchan and tgchan.is_ready()), label="تيليجرام فيديو (Telethon)")
         upload_conc = gr.Slider(1, 10, value=min(10, max(1, int(cfg.get("upload_concurrency", 5)))), step=1, label="⚡ عدد الحلقات المرفوعة بالتوازي على نفس السيرفر (يخلّص السيرفر كله قبل ما ينقل للي بعده)")
         with gr.Accordion("🔑 مفاتيح السيرفرات + استدعاء من Cloudflare Worker", open=False):
             gr.Markdown("**استدعاء المفاتيح من Cloudflare Worker (باسم مستخدم وكلمة سر):** أدخل رابط الـ Worker واليوزر والباسورد مرة واحدة لاستدعاء كل مفاتيحك على أي بود جديد.")
@@ -3435,22 +3590,31 @@ def _build_clear_flow(cfg, demo=None):
                 import_secrets_up = gr.File(label="📥 استيراد ملف subber_secrets.json (لو بود جديد)", type="filepath", file_types=[".json"])
                 export_secrets_out = gr.File(label="تحميل subber_secrets.json", visible=False)
             export_env_box = gr.Textbox(label="متغيرات RunPod Environment (انسخها في Template البود عشان أي بود جديد يستدعي المفاتيح لوحده)", lines=4, visible=False)
-        with gr.Accordion("📡 إعداد تيليجرام (مرة واحدة قبل البدء)", open=False):
-            _tg0 = tgchan.get_ui_state() if tgchan else {"api_id": "", "api_hash": "", "phone": "", "channel_title": "", "enabled": False, "status_text": "❌ موديول تيليجرام مش متاح (telegram_channel.py أو telethon ناقصة)"}
-            gr.Markdown("الرفع على قناة تيليجرام **خاصة بيك أنت بس**. الإعداد مرة واحدة: اكتب البيانات ← ابعت الكود ← سجّل الدخول ← أنشئ القناة. الجلسة بتتحفظ محلياً في `/workspace`. الأرقام بتتجاب من my.telegram.org ← API development tools.")
+        with gr.Accordion("🤖 إعداد بوت تيليجرام (لإرسال الروابط والتقارير — بدون أكواد تحقق!)", open=False):
+            gr.Markdown("اعمل بوت في 30 ثانية من `@BotFather` ← انسخ **Bot Token** هنا ← ابعت رسالة `/start` للبوت على تيليجرام ← اضغط **«🔍 جيب Chat ID تلقائياً»** ثم **«احفظ وجرّب البوت»**.")
             with gr.Row():
-                tg_api_id = gr.Textbox(value=_tg0["api_id"], label="API ID (من my.telegram.org)")
-                tg_api_hash = gr.Textbox(value=_tg0["api_hash"], label="API Hash", type="password")
-                tg_phone = gr.Textbox(value=_tg0["phone"], label="رقم تيليجرام بالصيغة الدولية (+20...)")
+                tg_bot_token = gr.Textbox(value=cfg.get("telegram_bot_token",""), type="password", label="Bot Token (من @BotFather)")
+                tg_bot_chat_id = gr.Textbox(value=cfg.get("telegram_chat_id",""), label="Chat ID (يُجلب تلقائياً)")
             with gr.Row():
-                tg_send_code_btn = gr.Button("1️⃣ إرسال كود الدخول", variant="secondary")
-                tg_code = gr.Textbox(label="2️⃣ الكود اللي وصلك على تيليجرام")
-                tg_password = gr.Textbox(label="باسورد التحقق بخطوتين (لو موجود)", type="password")
-                tg_login_btn = gr.Button("3️⃣ تسجيل الدخول", variant="secondary")
-            with gr.Row():
-                tg_channel_title = gr.Textbox(value=_tg0["channel_title"], label="اسم القناة الخاصة")
-                tg_setup_btn = gr.Button("📺 إنشاء / فحص القناة", variant="secondary")
-            tg_status = gr.Textbox(value=_tg0["status_text"], label="حالة تيليجرام", lines=4, interactive=False)
+                tg_bot_detect_btn = gr.Button("🔍 جيب Chat ID تلقائياً", variant="secondary")
+                tg_bot_test_btn = gr.Button("📨 احفظ وجرّب البوت الآن", variant="primary")
+            tg_bot_status = gr.Markdown("")
+            with gr.Accordion("📡 رفع ملفات الفيديو نفسها على قناة تيليجرام (Telethon — اختياري)", open=False):
+                _tg0 = tgchan.get_ui_state() if tgchan else {"api_id": "", "api_hash": "", "phone": "", "channel_title": "", "enabled": False, "status_text": "❌ موديول تيليجرام مش متاح (telegram_channel.py أو telethon ناقصة)"}
+                gr.Markdown("الرفع على قناة تيليجرام **خاصة بيك أنت بس**. الإعداد مرة واحدة: اكتب البيانات ← ابعت الكود ← سجّل الدخول ← أنشئ القناة. الجلسة بتتحفظ محلياً في `/workspace`. الأرقام بتتجاب من my.telegram.org ← API development tools.")
+                with gr.Row():
+                    tg_api_id = gr.Textbox(value=_tg0["api_id"], label="API ID (من my.telegram.org)")
+                    tg_api_hash = gr.Textbox(value=_tg0["api_hash"], label="API Hash", type="password")
+                    tg_phone = gr.Textbox(value=_tg0["phone"], label="رقم تيليجرام بالصيغة الدولية (+20...)")
+                with gr.Row():
+                    tg_send_code_btn = gr.Button("1️⃣ إرسال كود الدخول", variant="secondary")
+                    tg_code = gr.Textbox(label="2️⃣ الكود اللي وصلك على تيليجرام")
+                    tg_password = gr.Textbox(label="باسورد التحقق بخطوتين (لو موجود)", type="password")
+                    tg_login_btn = gr.Button("3️⃣ تسجيل الدخول", variant="secondary")
+                with gr.Row():
+                    tg_channel_title = gr.Textbox(value=_tg0["channel_title"], label="اسم القناة الخاصة")
+                    tg_setup_btn = gr.Button("📺 إنشاء / فحص القناة", variant="secondary")
+                tg_status = gr.Textbox(value=_tg0["status_text"], label="حالة تيليجرام", lines=4, interactive=False)
         start = gr.Button("ابدأ الترجمة والحرق والرفع", variant="primary")
         back = gr.Button("رجوع للمصدر")
     with gr.Column(visible=False, elem_classes=["ippo-step-card","arena-card","ippo-s3"]) as processing_group:
@@ -3474,7 +3638,8 @@ def _build_clear_flow(cfg, demo=None):
                 m_pixeldrain = gr.Checkbox(value=False, label="Pixeldrain")
                 m_gofile = gr.Checkbox(value=False, label="GoFile")
                 m_upfiles = gr.Checkbox(value=False, label="UpFiles (ربح)")
-                m_tg_upload = gr.Checkbox(value=bool(tgchan and tgchan.is_ready()), label="تيليجرام")
+                m_tg_bot_send = gr.Checkbox(value=bool(_saved_hosts.get("tg_bot", True)), label="🤖 إرسال للبوت")
+                m_tg_upload = gr.Checkbox(value=bool(tgchan and tgchan.is_ready()), label="تيليجرام فيديو")
             m_upload_conc = gr.Slider(1, 10, value=min(10, max(1, int(cfg.get("upload_concurrency", 5)))), step=1, label="⚡ عدد الحلقات المرفوعة بالتوازي على نفس السيرفر")
             upload_button = gr.Button("🚀 ارفع على السيرفرات المختارة الآن", variant="primary")
             with gr.Row():
@@ -3524,7 +3689,7 @@ def _build_clear_flow(cfg, demo=None):
         if ordered and not part:
             yield [], {}, gr.update(interactive=False), "✅ مفيش دفعات تانية. كل الحلقات المختارة خلصت.", gr.update(interactive=True)
             return
-        for values in step_download_wizard(resolved,part if ordered else selected,mapping,anime,SERIES_NEW_OPT):
+        for values in step_download_wizard(resolved,part if ordered else selected,mapping,anime,SERIES_NEW_OPT, start_ep_offset=int(pos or 0)):
             values = list(values)
             if ordered and values[0] and isinstance(values[3], str) and values[3].startswith("✓"):
                 values[3] = f"✓ الدفعة {int(pos or 0)//bsz_n + 1} من {total_batches}: " + values[3][1:].strip()
@@ -3592,7 +3757,7 @@ def _build_clear_flow(cfg, demo=None):
                    gr.update(visible=failed),gr.update(visible=not failed and not complete),gr.update(visible=complete))
         if completed:
             _delete_batch_subs(items, selection)
-    key_inputs = [dood_key, dood_mirror, mp4_key, uq_key, uq_domain, sw_key, fm_key, px_key, gf_token, key, upfiles_key]
+    key_inputs = [dood_key, dood_mirror, mp4_key, uq_key, uq_domain, sw_key, fm_key, px_key, gf_token, key, upfiles_key, tg_bot_token, tg_bot_chat_id]
     cf_inputs = [cf_vault_url, cf_vault_user, cf_vault_pass]
     recall_outputs = key_inputs + cf_inputs + [save_keys_status]
     save_keys_btn.click(save_upload_keys, key_inputs, [save_keys_status], queue=False)
@@ -3603,6 +3768,23 @@ def _build_clear_flow(cfg, demo=None):
     export_keys_btn.click(export_secrets_package, key_inputs, [export_secrets_out, export_env_box, save_keys_status], queue=False)
     if demo is not None:
         demo.load(recall_all_keys, [], recall_outputs, queue=False)
+
+    def _sync_ap_hosts_to_step2(selected_hosts):
+        sel = set(selected_hosts or [])
+        flags = [lbl in sel for lbl, _ in _host_key_pairs]
+        save_hosts_pref(*flags, bool(tg_bot_send.value))
+        return tuple(flags)
+
+    ap_hosts.change(
+        _sync_ap_hosts_to_step2,
+        [ap_hosts],
+        [dood, mp4upload, streamwish, filemoon, pixeldrain, gofile, upfiles, uqload],
+        queue=False,
+    )
+    host_pref_cbs = [dood, mp4upload, uqload, streamwish, filemoon, pixeldrain, gofile, upfiles, tg_bot_send]
+    for _hcb in host_pref_cbs:
+        _hcb.change(save_hosts_pref, host_pref_cbs, [], queue=False)
+
     upload_args = [
         job,
         dood, dood_key, dood_mirror,
@@ -3615,6 +3797,7 @@ def _build_clear_flow(cfg, demo=None):
         upfiles, upfiles_key,
         tg_upload, series, series_picker,
         upload_conc,
+        tg_bot_send, tg_bot_token, tg_bot_chat_id,
     ]
     manual_upload_args = [
         job,
@@ -3628,11 +3811,13 @@ def _build_clear_flow(cfg, demo=None):
         m_upfiles, upfiles_key,
         m_tg_upload, series, series_picker,
         m_upload_conc,
+        m_tg_bot_send, tg_bot_token, tg_bot_chat_id,
     ]
     def auto_upload(
         job_state,
         d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
         uf_on, uf_key, tg_v, anime, pick, u_conc_v=5,
+        tg_bot_on=True, tg_bt="", tg_cid="",
     ):
         if not job_state or not job_state.get("files"):
             yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), "failed"
@@ -3647,6 +3832,7 @@ def _build_clear_flow(cfg, demo=None):
                 job_state,
                 d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
                 tg_v, anime, pick, status_box=box, enable_upfiles=uf_on, upfiles_key=uf_key, upload_concurrency=u_conc_v,
+                send_tg_bot=tg_bot_on, tg_bot_token=tg_bt, tg_bot_chat_id=tg_cid,
             ):
                 yield hud, log_txt, watch_txt, dl_txt, links_txt, bulk_txt, gr.skip(), gr.skip()
         finally:
@@ -3656,12 +3842,14 @@ def _build_clear_flow(cfg, demo=None):
         job_state,
         d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
         uf_on, uf_key, tg_v, anime, pick, u_conc_v=5,
+        tg_bot_on=True, tg_bt="", tg_cid="",
     ):
         box = {}
         for hud, log_txt, watch_txt, dl_txt, links_txt, bulk_txt in step2_approve_and_upload(
             job_state,
             d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
             tg_v, anime, pick, status_box=box, enable_upfiles=uf_on, upfiles_key=uf_key, upload_concurrency=u_conc_v,
+            send_tg_bot=tg_bot_on, tg_bot_token=tg_bt, tg_bot_chat_id=tg_cid,
         ):
             yield hud, log_txt, watch_txt, dl_txt, links_txt, bulk_txt, gr.skip()
         yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), box.get("state", "failed") if box.get("state") != "pending" else "failed"
@@ -3686,17 +3874,36 @@ def _build_clear_flow(cfg, demo=None):
                 [progress,logs,preview,videos,ass,job,en_files,subtitle_group,processing_group,result_group])
     upload_event = start_event.then(auto_upload, upload_args, [progress, logs, watch_links_box, dl_links_box, links, animerza_bulk_box, processing_group, upload_status])
     if tgchan:
+        def _ui_bot_detect(tok):
+            try:
+                cid = tgchan.bot_detect_chat_id(tok)
+                return cid, f"✅ تم جلب Chat ID تلقائياً: `{cid}` وحفظه! اضغط «احفظ وجرّب البوت الآن» للتأكد."
+            except Exception as exc:
+                return gr.skip(), f"⚠️ {exc}"
+
+        def _ui_bot_test(tok, cid):
+            res = tgchan.bot_test_message(tok, cid)
+            new_cid = tgchan.bot_load_config().get("chat_id", cid)
+            ok_flag = res.startswith("✅")
+            return new_cid, res, (True if ok_flag else gr.skip()), (True if ok_flag else gr.skip())
+
+        tg_bot_detect_btn.click(_ui_bot_detect, [tg_bot_token], [tg_bot_chat_id, tg_bot_status], queue=False)
+        tg_bot_test_btn.click(_ui_bot_test, [tg_bot_token, tg_bot_chat_id], [tg_bot_chat_id, tg_bot_status, tg_bot_send, m_tg_bot_send], queue=False)
         tg_send_code_btn.click(fn=tgchan.ui_send_code, inputs=[tg_api_id, tg_api_hash, tg_phone], outputs=[tg_status])
         tg_login_btn.click(fn=tgchan.ui_complete_login, inputs=[tg_code, tg_password], outputs=[tg_status])
         tg_setup_btn.click(fn=tgchan.ui_ensure_channel, inputs=[tg_channel_title], outputs=[tg_status])
         tg_setup_btn.click(fn=lambda: gr.update(value=bool(tgchan.is_ready())), outputs=[tg_upload], queue=False)
-    step2_cbs = [dood, mp4upload, uqload, streamwish, filemoon, pixeldrain, gofile, upfiles, tg_upload, upload_conc]
-    step4_cbs = [m_dood, m_mp4upload, m_uqload, m_streamwish, m_filemoon, m_pixeldrain, m_gofile, m_upfiles, m_tg_upload, m_upload_conc]
+    step2_cbs = [dood, mp4upload, uqload, streamwish, filemoon, pixeldrain, gofile, upfiles, tg_bot_send, tg_upload, upload_conc]
+    step4_cbs = [m_dood, m_mp4upload, m_uqload, m_streamwish, m_filemoon, m_pixeldrain, m_gofile, m_upfiles, m_tg_bot_send, m_tg_upload, m_upload_conc]
     start.click(lambda *vals: tuple(vals), step2_cbs, step4_cbs, queue=False)
     upload_conc.change(save_upload_conc_pref, [upload_conc], [], queue=False)
     m_upload_conc.change(save_upload_conc_pref, [m_upload_conc], [], queue=False)
     job.change(_desktop_6080_status_text, [job], [desktop_6080_info], queue=False)
     desktop_6080_btn.click(launch_desktop_6080_browser, [job], [desktop_6080_info], queue=False)
+    keep_for_season_zip.change(
+        lambda k: gr.update(value="📦 احفظ الحلقات الجاهزة وامسح الخام فقط ← ابدأ الدفعة التالية" if k else "امسح الدفعة وابدأ الدفعة التالية"),
+        [keep_for_season_zip], [again], queue=False,
+    )
     upload_button.click(lambda: gr.update(visible=True),outputs=[processing_group],queue=False)
     upload_event2 = upload_button.click(manual_upload, manual_upload_args, [progress, logs, watch_links_box, dl_links_box, links, animerza_bulk_box, upload_status])
     batch_outputs = [manifest, choices, job, upload_status, progress, logs, preview, videos, ass, en_files, watch_links_box, dl_links_box, links, animerza_bulk_box, again,
@@ -3815,6 +4022,14 @@ def _build_clear_flow(cfg, demo=None):
                     link_lines.append(f"{h_name} ({q_tag} ZIP): ❌ فشل ({exc})")
             link_lines.append("")
 
+        zip_links_txt = "\n".join(link_lines).strip()
+        if tgchan and tgchan.bot_is_ready() and zip_links_txt:
+            try:
+                tgchan.bot_send_text(f"🏁 ملفات ZIP للموسم الكامل — {s_dot}\n\n{zip_links_txt}")
+                _zlog("🤖✅ تم إرسال روابط الـ ZIP إلى بوت تيليجرام!")
+            except Exception as exc_b:
+                _zlog(f"⚠️ تعذر إرسال روابط ZIP للبوت: {exc_b}")
+
         if wipe_eps:
             for d_del in search_dirs:
                 try:
@@ -3823,13 +4038,312 @@ def _build_clear_flow(cfg, demo=None):
                 except Exception:
                     pass
 
-        yield render_progress_hud(100.0, "SEASON ZIP · DONE ✓", f"اكتمل تجهيز ورفع {len(zip_paths)} ملف ZIP للموسم!", s_dot, ", ".join(zips_map.keys()), mode="done"), "\n".join(logs_z[-120:]), zip_paths, "\n".join(link_lines).strip(), gr.skip()
+        yield render_progress_hud(100.0, "SEASON ZIP · DONE ✓", f"اكتمل تجهيز ورفع {len(zip_paths)} ملف ZIP للموسم!", s_dot, ", ".join(zips_map.keys()), mode="done"), "\n".join(logs_z[-120:]), zip_paths, zip_links_txt, gr.skip()
 
     season_finish_btn.click(
         finish_season_zips,
         [job, series, series_picker, sz_upfiles, sz_gofile, sz_pixeldrain, upfiles_key, gf_token, px_key, sz_wipe_after],
         [progress, logs, season_zip_files, season_zip_links, processing_group],
     )
+
+    def _merge_quality_sections(texts: List[str], kind_label: str) -> str:
+        buckets: Dict[str, List[str]] = {}
+        order_q: List[str] = []
+        for raw_t in texts or []:
+            if not (raw_t or "").strip():
+                continue
+            cur_q = ""
+            for ln in raw_t.splitlines():
+                m_h = re.match(r"^═══ .*? — (\S+) ═══$", ln.strip())
+                if m_h:
+                    cur_q = m_h.group(1)
+                    if cur_q not in buckets:
+                        buckets[cur_q] = []
+                        order_q.append(cur_q)
+                    continue
+                if cur_q:
+                    buckets[cur_q].append(ln)
+        if not order_q:
+            return "\n\n".join(t.strip() for t in (texts or []) if (t or "").strip())
+        final_q = [q for q in ("2160p", "1080p", "720p", "480p") if q in buckets] + [q for q in order_q if q not in ("2160p", "1080p", "720p", "480p")]
+        out_l: List[str] = []
+        for q in final_q:
+            body_lines = [b for b in buckets[q] if b.strip()]
+            if not body_lines:
+                continue
+            out_l.append(f"═══ {kind_label} — {q} ═══")
+            out_l.extend(body_lines)
+            out_l.append("")
+        return "\n".join(out_l).strip()
+
+    def _merge_bulk_lines(texts: List[str]) -> str:
+        bw: Dict[str, List[str]] = {}
+        bd: Dict[str, List[str]] = {}
+        for raw_t in texts or []:
+            for ln in (raw_t or "").splitlines():
+                s = ln.strip()
+                if not s:
+                    continue
+                if s.startswith("[DL]"):
+                    parts = [p.strip() for p in s.split("|")]
+                    q = parts[2] if len(parts) > 2 else "other"
+                    bd.setdefault(q, []).append(s)
+                else:
+                    parts = [p.strip() for p in s.split("|")]
+                    q = parts[2] if len(parts) > 2 else "other"
+                    bw.setdefault(q, []).append(s)
+        q_seq = ("2160p", "1080p", "720p", "480p")
+        out_b: List[str] = []
+        for q in [x for x in q_seq if x in bw] + [x for x in bw if x not in q_seq]:
+            out_b.extend(bw[q])
+        if bw and bd:
+            out_b.append("")
+        for q in [x for x in q_seq if x in bd] + [x for x in bd if x not in q_seq]:
+            out_b.extend(bd[q])
+        return "\n".join(out_b).strip()
+
+    def run_autopilot(
+        src, uploaded, selected, mapping, anime, selected_series, bsz, ap_hosts_sel, ap_bot_on, ap_zip_on,
+        provider_v, key_v, model_v, base_v, codec_v, cq_v, conc_v, logo_v, q720_v, q480_v, preset_v, offset_v,
+        d_key, d_mir, m_key, u_key, u_dom, s_key, f_key, p_key, g_tok, uf_key, u_conc_v,
+        tg_bt, tg_cid, zip_uf_on, zip_gf_on, zip_px_on,
+    ):
+        anime_eff = anime if selected_series == SERIES_NEW_OPT else selected_series
+        try:
+            resolved = _wizard_source_text(src, uploaded)
+        except ValueError as exc:
+            err_m = "❌ " + str(exc)
+            yield (gr.skip(),) * 17 + (err_m, gr.skip())
+            return
+        if not resolved.strip():
+            yield (gr.skip(),) * 17 + ("❌ حط رابط تورنت أو ارفع ملف .torrent الأول.", gr.skip())
+            return
+        if not (anime_eff or "").strip():
+            yield (gr.skip(),) * 17 + ("❌ اختار الأنمي أو اكتب اسمه الأول.", gr.skip())
+            return
+
+        bsz_n = _clamp_batch_size(bsz)
+        _, ordered = _batch_slice(selected, mapping, 0, bsz_n)
+        if not ordered:
+            # لو ملف محلي واحد من غير checkboxes
+            total_batches = 1
+            slices: List[Optional[List[str]]] = [None]
+        else:
+            total_batches = max(1, -(-len(ordered) // bsz_n))
+            slices = [ordered[p:p + bsz_n] for p in range(0, len(ordered), bsz_n)]
+
+        sel_h = set(ap_hosts_sel or [])
+        d_on = "Dood / Playmogo" in sel_h
+        m_on = "Mp4upload" in sel_h
+        sw_on = "Streamwish" in sel_h
+        fm_on = "Filemoon" in sel_h
+        px_on = "Pixeldrain" in sel_h
+        gf_on = "GoFile" in sel_h
+        uf_on = "UpFiles" in sel_h
+        uq_on = "Uqload" in sel_h
+
+        cur_s = load_settings()
+        key_v = (key_v or "").strip() or cur_s.get("api_key", "")
+        ext_quals = tuple(q for q, on in ((720, bool(q720_v)), (480, bool(q480_v))) if on)
+        s_dot = dotted_core(anime_eff) or "Anime"
+
+        all_watch: List[str] = []
+        all_dl: List[str] = []
+        all_bulk: List[str] = []
+        all_rep: List[str] = []
+        season_dirs: List[str] = []
+        last_job: Dict[str, Any] = {}
+        last_prev = None
+        last_vids = None
+        last_ass = None
+        last_en = None
+        ap_logs: List[str] = []
+
+        def _ap_log(msg: str) -> None:
+            ap_logs.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+
+        _ap_log(f"🤖 بدء الوضع الآلي الكامل لـ {anime_eff}: {len(ordered) or 1} حلقة على {total_batches} دفعة (حجم الدفعة {bsz_n}).")
+        yield (
+            render_progress_hud(1.0, "AUTO-PILOT · STARTING", f"بدء الوضع الآلي للموسم بالكامل ({total_batches} دفعات)...", anime_eff, "جاري التحضير...", mode="cyan"),
+            "\n".join(ap_logs[-120:]),
+            None, None, None, {}, None, "", "", "", "", [], "",
+            gr.update(visible=False), gr.update(visible=False), gr.update(visible=True), gr.update(visible=False),
+            "🤖 الوضع الآلي شغال الآن...", gr.update(interactive=False),
+        )
+
+        for b_idx, part_slice in enumerate(slices, 1):
+            offset_p = (b_idx - 1) * bsz_n
+            _ap_log(f"━━━ 🤖 الدفعة {b_idx}/{total_batches}: جاري التحميل... ━━━")
+            b_manifest: List[Dict[str, Any]] = []
+            dl_err = ""
+            for vals in step_download_wizard(resolved, part_slice if part_slice is not None else selected, mapping, anime_eff, SERIES_NEW_OPT, start_ep_offset=offset_p):
+                if vals[0]:
+                    b_manifest = vals[0]
+                msg_d = str(vals[3] or "")
+                if msg_d.startswith("❌"):
+                    dl_err = msg_d
+                yield (
+                    render_progress_hud(5.0, f"AUTO-PILOT · BATCH {b_idx}/{total_batches} · DOWNLOAD", f"الدفعة {b_idx} من {total_batches}: تحميل الحلقات...", msg_d[:90], anime_eff, mode="cyan"),
+                    "\n".join((ap_logs + [msg_d])[-120:]),
+                    gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                    gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                    gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                )
+            if not b_manifest:
+                raise gr.Error(dl_err or f"فشل تحميل الدفعة {b_idx}.")
+
+            _ap_log(f"🔍 الدفعة {b_idx}/{total_batches}: فحص ترجمات miraianime...")
+            yield (
+                render_progress_hud(10.0, f"AUTO-PILOT · BATCH {b_idx}/{total_batches} · SUBTITLES", "فحص ترجمات miraianime الجاهزة...", f"{len(b_manifest)} حلقات", anime_eff, mode="cyan"),
+                "\n".join(ap_logs[-120:]),
+                gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+            )
+            b_choices, mirai_msg = _mirai_prefetch(b_manifest, {})
+            if mirai_msg:
+                _ap_log(mirai_msg.replace("\n\n", " | "))
+
+            src_paths = "\n".join(it["path"] for it in b_manifest)
+            burn_args = [
+                src_paths, anime_eff, SERIES_NEW_OPT, "bleach_style", cfg.get("wrap_mode", "sequential"), cfg.get("soften_exclaim", True),
+                "Auto (سحب ترجمة MKV إن وجدت، وإلا Whisper)", "large-v3", provider_v, key_v, model_v, base_v,
+                codec_v, cq_v, (preset_v or cfg.get("preset", "p5")), cfg.get("x265_preset", "slow"), "copy",
+                cfg.get("credit_translator", ""), cfg.get("credit_typesetter", ""), cfg.get("credit_encoder", ""), False,
+                logo_v, cfg.get("logo_opacity", 0.47), cfg.get("logo_scale", 0.115), [], {}, False, conc_v, "grid", "",
+                b_manifest, b_choices, ext_quals, float(offset_v or 0.0),
+            ]
+            b_job: Dict[str, Any] = {}
+            for res_b in step_batch_process(*burn_args):
+                if isinstance(res_b[7], dict) and res_b[7].get("files"):
+                    b_job = res_b[7]
+                    last_job = b_job
+                if res_b[2] is not None:
+                    last_prev = res_b[2]
+                if res_b[5] is not None:
+                    last_vids = res_b[5]
+                if res_b[6] is not None:
+                    last_ass = res_b[6]
+                if res_b[14] is not None:
+                    last_en = res_b[14]
+                yield (
+                    res_b[0],
+                    res_b[1],
+                    gr.skip(), gr.skip(), gr.skip(), b_job or gr.skip(), gr.skip(),
+                    gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                    gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                )
+            _delete_batch_subs(b_manifest, b_choices)
+            if not b_job or not b_job.get("files"):
+                _ap_log(f"⚠️ الدفعة {b_idx} لم تنتج ملفات — تخطي.")
+                continue
+            if b_job.get("folder") and b_job["folder"] not in season_dirs:
+                season_dirs.append(b_job["folder"])
+
+            if any((d_on, m_on, uq_on, sw_on, fm_on, px_on, gf_on, uf_on)):
+                b_w, b_d, b_r, b_b = "", "", "", ""
+                for hud_u, log_u, w_u, d_u, r_u, b_u in step2_approve_and_upload(
+                    b_job,
+                    d_on, d_key or cur_s.get("dood_api_key", ""), d_mir or cur_s.get("dood_mirror", "https://playmogo.com"),
+                    m_on, m_key or cur_s.get("mp4upload_api_key", ""),
+                    uq_on, u_key or cur_s.get("uqload_api_key", ""), u_dom or cur_s.get("uqload_domain", "https://uqload.cx"),
+                    sw_on, s_key or cur_s.get("streamwish_api_key", ""),
+                    fm_on, f_key or cur_s.get("filemoon_api_key", ""),
+                    px_on, p_key or cur_s.get("pixeldrain_api_key", ""),
+                    gf_on, g_tok or cur_s.get("gofile_api_token", ""),
+                    False, anime_eff, SERIES_NEW_OPT,
+                    enable_upfiles=uf_on, upfiles_key=uf_key or cur_s.get("upfiles_api_key", ""),
+                    upload_concurrency=u_conc_v,
+                    send_tg_bot=bool(ap_bot_on), tg_bot_token=tg_bt, tg_bot_chat_id=tg_cid,
+                ):
+                    b_w, b_d, b_r, b_b = w_u or b_w, d_u or b_d, r_u or b_r, b_u or b_b
+                    yield (
+                        hud_u, log_u,
+                        gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                        _merge_quality_sections(all_watch + ([b_w] if b_w else []), "📺 روابط المشاهدة"),
+                        _merge_quality_sections(all_dl + ([b_d] if b_d else []), "⬇️ روابط التحميل"),
+                        "\n".join(all_rep + ([b_r] if b_r else [])),
+                        _merge_bulk_lines(all_bulk + ([b_b] if b_b else [])),
+                        gr.skip(), gr.skip(),
+                        gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                    )
+                if b_w:
+                    all_watch.append(b_w)
+                if b_d:
+                    all_dl.append(b_d)
+                if b_r:
+                    all_rep.append(b_r)
+                if b_b:
+                    all_bulk.append(b_b)
+
+            # مسح الخام تلقائياً بعد كل دفعة لتوفير المساحة (ونحتفظ بالمخرجات لو المستخدم عايز ZIP في الآخر)
+            _wipe_episode_files(b_manifest, b_job, keep_outputs=bool(ap_zip_on))
+            _ap_log(f"✅ الدفعة {b_idx}/{total_batches} خلصت واتنضف الخام.")
+
+        merged_w = _merge_quality_sections(all_watch, "📺 روابط المشاهدة")
+        merged_d = _merge_quality_sections(all_dl, "⬇️ روابط التحميل")
+        merged_b = _merge_bulk_lines(all_bulk)
+        merged_r = "\n\n".join(all_rep)
+
+        season_summary_dir = STORAGE_ROOT / "_season_links" / _safe_name(s_dot)
+        season_summary_dir.mkdir(parents=True, exist_ok=True)
+        (season_summary_dir / "watch_links_season.txt").write_text(merged_w, encoding="utf-8")
+        (season_summary_dir / "download_links_season.txt").write_text(merged_d, encoding="utf-8")
+        (season_summary_dir / "animerza_bulk_season.txt").write_text(merged_b, encoding="utf-8")
+
+        zip_paths: List[str] = []
+        zip_links_txt = ""
+        if ap_zip_on and season_dirs:
+            for hud_z, log_z, zp_z, zl_z, _ in finish_season_zips(
+                last_job, anime_eff, SERIES_NEW_OPT, zip_uf_on, zip_gf_on, zip_px_on, uf_key, g_tok, p_key, False
+            ):
+                if isinstance(zp_z, list):
+                    zip_paths = zp_z
+                if isinstance(zl_z, str) and zl_z:
+                    zip_links_txt = zl_z
+                yield (
+                    hud_z, log_z,
+                    gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                    merged_w, merged_d, merged_r, merged_b, zip_paths, zip_links_txt,
+                    gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                )
+
+        if tgchan and ap_bot_on:
+            _bt = (tg_bt or "").strip()
+            _bc = (tg_cid or "").strip()
+            if (bool(_bt and _bc) or tgchan.bot_is_ready()):
+                try:
+                    tgchan.bot_send_text(f"🏁 اكتمل الموسم بالكامل عبر الوضع الآلي (Auto-Pilot): {anime_eff} ✅\nمرفق ملفات الموسم المجمعة (1080p ← 720p ← 480p).", token=_bt, chat_id=_bc)
+                    if merged_w:
+                        tgchan.bot_send_document(str(season_summary_dir / "watch_links_season.txt"), caption=f"📺 كل روابط المشاهدة — {anime_eff}", token=_bt, chat_id=_bc)
+                    if merged_d:
+                        tgchan.bot_send_document(str(season_summary_dir / "download_links_season.txt"), caption=f"⬇️ كل روابط التحميل — {anime_eff}", token=_bt, chat_id=_bc)
+                    if merged_b:
+                        tgchan.bot_send_document(str(season_summary_dir / "animerza_bulk_season.txt"), caption=f"📋 كتلة Animerza للموسم كله — {anime_eff}", token=_bt, chat_id=_bc)
+                except Exception as exc_f:
+                    _ap_log(f"⚠️ تعذر إرسال ملفات الموسم للبوت: {exc_f}")
+
+        yield (
+            render_progress_hud(100.0, "AUTO-PILOT · SEASON COMPLETE ✓", f"تم إنهاء الموسم بالكامل ({total_batches} دفعات) تلقائياً!", anime_eff, "جاهز في الخطوة 4 + بوت تيليجرام", mode="done"),
+            "\n".join(ap_logs[-120:]),
+            last_prev, last_vids, last_ass, last_job, last_en,
+            merged_w, merged_d, merged_r, merged_b, zip_paths, zip_links_txt,
+            gr.update(visible=False), gr.update(visible=False), gr.update(visible=True), gr.update(visible=True),
+            "✅ الوضع الآلي خلص الموسم بالكامل!", gr.update(interactive=True),
+        )
+
+    autopilot_inputs = [
+        source, local_file, picks, file_map, series, series_picker, batch_size_ctrl, ap_hosts, ap_send_bot, ap_pack_zip,
+        provider, key, model, base, codec, cq, concurrency, logo_position, extra_720p, extra_480p, nvenc_preset, sub_offset_sec,
+        dood_key, dood_mirror, mp4_key, uq_key, uq_domain, sw_key, fm_key, px_key, gf_token, upfiles_key, upload_conc,
+        tg_bot_token, tg_bot_chat_id, sz_upfiles, sz_gofile, sz_pixeldrain,
+    ]
+    autopilot_outputs = [
+        progress, logs, preview, videos, ass, job, en_files,
+        watch_links_box, dl_links_box, links, animerza_bulk_box, season_zip_files, season_zip_links,
+        source_group, subtitle_group, processing_group, result_group, status, again,
+    ]
+    autopilot_btn.click(run_autopilot, autopilot_inputs, autopilot_outputs)
     def _batch_reset(items, job_state, pos, selected, bsz=BATCH_SIZE, keep_for_zip=False):
         _wipe_episode_files(items, job_state, keep_outputs=bool(keep_for_zip))
         bsz_n = _clamp_batch_size(bsz)

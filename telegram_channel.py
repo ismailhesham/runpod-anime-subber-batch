@@ -15,8 +15,11 @@ import os
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 try:
     from telethon import TelegramClient, functions, types
@@ -183,7 +186,13 @@ async def _ensure_client():
     api_hash = str(st.get("api_hash") or "").strip()
     if not api_id or not api_hash:
         raise RuntimeError("مفيش API ID / API Hash محفوظين — اكتبهم في إعدادات تيليجرام الأول.")
-    client = TelegramClient(SESSION_FILE, api_id, api_hash, loop=_get_runner().loop)
+    client = TelegramClient(
+        SESSION_FILE, api_id, api_hash,
+        loop=_get_runner().loop,
+        device_model="Animerza Desktop",
+        system_version="Ubuntu 24.04",
+        app_version="5.9.0",
+    )
     await client.connect()
     _client = client
     return client
@@ -427,7 +436,7 @@ def build_caption(series_name: str, ep_num: int, quality: str = "") -> str:
     series = (series_name or "").strip() or "Anime"
     q = f" | {quality}" if quality else ""
     if ep_num and ep_num > 0:
-        return f"الحلقة {ep_num} من {series}{q}\n{series} | EP{ep_num:03d}{q}\n{BRAND_FOOTER}"
+        return f"الحلقة {ep_num} من {series}{q}\n{series} | EP{ep_num}{q}\n{BRAND_FOOTER}"
     return f"{series}{q}\n{BRAND_FOOTER}"
 
 
@@ -513,3 +522,177 @@ def upload_episode(
     _save_state(st, backup=False)
     _log(log_cb, f"✅ اترفعت على تيليجرام (رسالة #{msg_id}) — {st.get('channel_title') or ''}")
     return f"https://t.me/c/{chan_id}/{msg_id}" if msg_id else "تم الرفع"
+
+
+# --------------------------------------------------------- Bot API (no OTP) ----
+BOT_FILE = Path(os.environ.get("RUNPOD_TG_BOT", "/workspace/telegram_bot.json"))
+
+
+def _read_secrets_bot() -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for sp in (Path(os.environ.get("RUNPOD_SECRETS_FILE", "/workspace/subber_secrets.json")), Path(__file__).resolve().parent / ".secrets.json"):
+        if sp.is_file():
+            try:
+                raw = json.loads(sp.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+                        v = str(raw.get(k) or "").strip()
+                        if v:
+                            out[k] = v
+            except Exception:
+                pass
+    return out
+
+
+def bot_load_config() -> Dict[str, str]:
+    sec = _read_secrets_bot()
+    saved: Dict[str, Any] = {}
+    if BOT_FILE.is_file():
+        try:
+            saved = json.loads(BOT_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            saved = {}
+    tok = (
+        os.environ.get("TELEGRAM_BOT_TOKEN")
+        or sec.get("TELEGRAM_BOT_TOKEN")
+        or str(saved.get("bot_token") or "")
+    ).strip()
+    cid = (
+        os.environ.get("TELEGRAM_CHAT_ID")
+        or sec.get("TELEGRAM_CHAT_ID")
+        or str(saved.get("chat_id") or "")
+    ).strip()
+    return {"bot_token": tok, "chat_id": cid}
+
+
+def bot_save_config(token: str, chat_id: str) -> str:
+    tok = (token or "").strip()
+    cid = (chat_id or "").strip()
+    if not tok:
+        raise ValueError("اكتب Bot Token (من @BotFather) الأول.")
+    data = {"bot_token": tok, "chat_id": cid}
+    BOT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    BOT_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(BOT_FILE, 0o600)
+    except Exception:
+        pass
+    os.environ["TELEGRAM_BOT_TOKEN"] = tok
+    if cid:
+        os.environ["TELEGRAM_CHAT_ID"] = cid
+    _drive_push(BOT_FILE.name)
+    return "✅ تم حفظ إعدادات بوت تيليجرام" + (" (Token + Chat ID)." if cid else " (Token فقط — اضغط جيب Chat ID بعد ما تبعت رسالة للبوت).")
+
+
+def bot_is_ready() -> bool:
+    cfg = bot_load_config()
+    return bool(cfg["bot_token"] and cfg["chat_id"])
+
+
+def bot_detect_chat_id(token: str = "") -> str:
+    tok = (token or "").strip() or bot_load_config()["bot_token"]
+    if not tok:
+        raise ValueError("اكتب Bot Token الأول.")
+    url = f"https://api.telegram.org/bot{urllib.parse.quote(tok, safe=':')}/getUpdates?limit=25"
+    req = urllib.request.Request(url, headers={"User-Agent": "AnimeSubber/1.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+    if not data.get("ok"):
+        raise RuntimeError(data.get("description") or "تعذر الاتصال بالبوت — راجع التوكن.")
+    results = data.get("result") or []
+    for item in reversed(results):
+        for key in ("message", "edited_message", "channel_post", "my_chat_member"):
+            blk = item.get(key)
+            if isinstance(blk, dict) and isinstance(blk.get("chat"), dict) and blk["chat"].get("id") is not None:
+                cid = str(blk["chat"]["id"])
+                bot_save_config(tok, cid)
+                return cid
+    raise RuntimeError("لسه مفيش رسالة وصلت للبوت — افتح البوت في تيليجرام واضغط Start أو ابعتله أي كلمة، وبعدين دوس الزرار ده تاني.")
+
+
+def _split_chunks(text: str, limit: int = 3900) -> List[str]:
+    s = (text or "").strip()
+    if len(s) <= limit:
+        return [s] if s else []
+    chunks: List[str] = []
+    cur: List[str] = []
+    cur_len = 0
+    for ln in s.splitlines():
+        add = len(ln) + 1
+        if cur and cur_len + add > limit:
+            chunks.append("\n".join(cur))
+            cur = [ln]
+            cur_len = add
+        elif add > limit:
+            if cur:
+                chunks.append("\n".join(cur))
+                cur = []
+                cur_len = 0
+            for i in range(0, len(ln), limit):
+                chunks.append(ln[i:i + limit])
+        else:
+            cur.append(ln)
+            cur_len += add
+    if cur:
+        chunks.append("\n".join(cur))
+    return chunks
+
+
+def bot_send_text(text: str, token: str = "", chat_id: str = "") -> bool:
+    cfg = bot_load_config()
+    tok = (token or "").strip() or cfg["bot_token"]
+    cid = (chat_id or "").strip() or cfg["chat_id"]
+    if not tok or not cid:
+        return False
+    chunks = _split_chunks(text, limit=3900)
+    if not chunks:
+        return False
+    url = f"https://api.telegram.org/bot{urllib.parse.quote(tok, safe=':')}/sendMessage"
+    for chunk in chunks:
+        body = json.dumps({
+            "chat_id": cid,
+            "text": chunk,
+            "disable_web_page_preview": True,
+        }, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json; charset=utf-8"})
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            res = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+            if not res.get("ok"):
+                raise RuntimeError(res.get("description") or "Telegram Bot API error")
+    return True
+
+
+def bot_send_document(file_path: str, caption: str = "", token: str = "", chat_id: str = "") -> bool:
+    cfg = bot_load_config()
+    tok = (token or "").strip() or cfg["bot_token"]
+    cid = (chat_id or "").strip() or cfg["chat_id"]
+    if not tok or not cid or not os.path.isfile(file_path):
+        return False
+    url = f"https://api.telegram.org/bot{urllib.parse.quote(tok, safe=':')}/sendDocument"
+    cmd = ["curl", "-sS", "-X", "POST", url, "-F", f"chat_id={cid}", "-F", f"document=@{file_path}"]
+    if (caption or "").strip():
+        cmd += ["-F", f"caption={caption.strip()[:1000]}"]
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    data = json.loads(out.stdout or "{}")
+    if not data.get("ok"):
+        raise RuntimeError(data.get("description") or out.stderr or "sendDocument failed")
+    return True
+
+
+def bot_test_message(token: str = "", chat_id: str = "") -> str:
+    tok = (token or "").strip() or bot_load_config()["bot_token"]
+    cid = (chat_id or "").strip() or bot_load_config()["chat_id"]
+    if not tok:
+        return "⚠️ اكتب Bot Token الأول."
+    if not cid:
+        try:
+            cid = bot_detect_chat_id(tok)
+        except Exception as exc:
+            return f"⚠️ {exc}"
+    else:
+        bot_save_config(tok, cid)
+    try:
+        bot_send_text("⚔️ تم ربط بوت Animerza بنجاح! هيوصلك هنا روابط المشاهدة والتحميل وتقارير الدفعات أول بأول من غير أي أكواد.", tok, cid)
+        return f"✅ تم الإرسال بنجاح إلى Chat ID: {cid} — بص على محادثة البوت في تيليجرام!"
+    except Exception as exc:
+        return f"❌ فشل الإرسال عبر البوت: {exc}"
