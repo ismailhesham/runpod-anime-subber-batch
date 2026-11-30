@@ -101,6 +101,8 @@ _SECRET_NAMES = (
     "UPLOADY_API_KEY",
     "USERSDRIVE_API_KEY",
     "UP4EVER_API_KEY",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
     "CF_VAULT_URL",
     "CF_VAULT_USER",
     "CF_VAULT_PASS",
@@ -705,7 +707,7 @@ def save_speed_prefs(conc_v, preset_v: str) -> None:
         if SETTINGS_FILE.is_file():
             cur = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         cur["concurrency"] = max(1, min(24, int(conc_v or 10)))
-        cur["preset"] = str(preset_v or "p4")
+        cur["preset"] = str(preset_v or "p5")
         SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
         SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
@@ -3454,7 +3456,7 @@ def _build_clear_flow(cfg, demo=None):
             gr.Markdown("علّم على السيرفرات اللي عايز ترفع عليها أوتوماتيك في كل الدفعات (بتتزامن مع الخطوة 2):")
             ap_hosts = gr.CheckboxGroup(choices=_host_choices, value=_default_ap_hosts, label="سيرفرات الرفع التلقائي")
             with gr.Row():
-                ap_send_bot = gr.Checkbox(value=True, label="🤖 ابعت الروابط للبوت (1080 ← 720 ← 480) بعد كل دفعة")
+                ap_send_bot = gr.Checkbox(value=bool(_saved_hosts.get("tg_bot", True)), label="🤖 ابعت الروابط للبوت (1080 ← 720 ← 480) بعد كل دفعة")
                 ap_pack_zip = gr.Checkbox(value=True, label="🏁 في نهاية الموسم: اجمع 3 ملفات ZIP وارفعهم")
         with gr.Row():
             download = gr.Button("حمّل وتحقق من الحلقات المختارة (تحكم يدوي)", variant="secondary")
@@ -3741,7 +3743,7 @@ def _build_clear_flow(cfg, demo=None):
         ext_quals = tuple(q for q, on in ((720, bool(q720_v)), (480, bool(q480_v))) if on)
         args = [source_paths,anime,SERIES_NEW_OPT,"bleach_style",cfg.get("wrap_mode","sequential"),cfg.get("soften_exclaim",True),
                 "Auto (سحب ترجمة MKV إن وجدت، وإلا Whisper)","large-v3",provider_v,key_v,model_v,base_v,
-                codec_v,cq_v,(preset_v or cfg.get("preset","p4")),cfg.get("x265_preset","slow"),"copy",
+                codec_v,cq_v,(preset_v or cfg.get("preset","p5")),cfg.get("x265_preset","slow"),"copy",
                 cfg.get("credit_translator",""),cfg.get("credit_typesetter",""),cfg.get("credit_encoder",""),False,
                 logo_v,cfg.get("logo_opacity",0.47),cfg.get("logo_scale",0.115),[],{},False,count_v,"grid","",items,selection,ext_quals,float(offset_v or 0.0)]
         completed = False
@@ -3769,15 +3771,20 @@ def _build_clear_flow(cfg, demo=None):
     if demo is not None:
         demo.load(recall_all_keys, [], recall_outputs, queue=False)
 
-    def _sync_ap_hosts_to_step2(selected_hosts):
+    def _sync_ap_hosts_to_step2(selected_hosts, tg_bot_val):
         sel = set(selected_hosts or [])
         flags = [lbl in sel for lbl, _ in _host_key_pairs]
-        save_hosts_pref(*flags, bool(tg_bot_send.value))
+        by_key = {hk: (lbl in sel) for lbl, hk in _host_key_pairs}
+        save_hosts_pref(
+            by_key["dood"], by_key["mp4upload"], by_key["uqload"],
+            by_key["streamwish"], by_key["filemoon"], by_key["pixeldrain"],
+            by_key["gofile"], by_key["upfiles"], bool(tg_bot_val),
+        )
         return tuple(flags)
 
     ap_hosts.change(
         _sync_ap_hosts_to_step2,
-        [ap_hosts],
+        [ap_hosts, tg_bot_send],
         [dood, mp4upload, streamwish, filemoon, pixeldrain, gofile, upfiles, uqload],
         queue=False,
     )
@@ -4125,6 +4132,34 @@ def _build_clear_flow(cfg, demo=None):
         bsz_n = _clamp_batch_size(bsz)
         _, ordered = _batch_slice(selected, mapping, 0, bsz_n)
         if not ordered:
+            src_lines = [ln.strip() for ln in resolved.splitlines() if ln.strip()]
+            has_remote = any(not Path(ln).exists() for ln in src_lines)
+            if has_remote:
+                yield (
+                    render_progress_hud(0.5, "AUTO-PILOT · LISTING", "جاري قراءة ملفات التورنت تلقائياً...", anime_eff, "انتظر ثواني...", mode="cyan"),
+                    "🔍 جاري قراءة قائمة الحلقات من التورنت تلقائياً...",
+                    gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                    gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                    gr.update(visible=False), gr.update(visible=False), gr.update(visible=True), gr.update(visible=False),
+                    "🔍 جاري فحص التورنت...", gr.update(interactive=False),
+                )
+                upd_list, auto_map, list_note = step_list_batch_files(resolved)
+                auto_picks = [val for _, val in (upd_list.get("choices") or [])]
+                if not auto_picks:
+                    err_l = f"❌ تعذر استخراج حلقات من التورنت:\n{list_note}"
+                    yield (
+                        render_progress_hud(0.0, "AUTO-PILOT · ERROR", "فشل قراءة التورنت", anime_eff, "—", mode="error"),
+                        err_l,
+                        gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                        gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                        gr.update(visible=True), gr.update(visible=False), gr.update(visible=False), gr.update(visible=False),
+                        err_l, gr.update(interactive=True),
+                    )
+                    return
+                selected = auto_picks
+                mapping = auto_map
+                _, ordered = _batch_slice(selected, mapping, 0, bsz_n)
+        if not ordered:
             # لو ملف محلي واحد من غير checkboxes
             total_batches = 1
             slices: List[Optional[List[str]]] = [None]
@@ -4190,7 +4225,16 @@ def _build_clear_flow(cfg, demo=None):
                     gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
                 )
             if not b_manifest:
-                raise gr.Error(dl_err or f"فشل تحميل الدفعة {b_idx}.")
+                err_b = dl_err or f"❌ فشل تحميل الدفعة {b_idx}."
+                yield (
+                    render_progress_hud(0.0, f"AUTO-PILOT · BATCH {b_idx} ERROR", err_b[:100], anime_eff, "—", mode="error"),
+                    "\n".join((ap_logs + [err_b])[-120:]),
+                    gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                    gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                    gr.update(visible=True), gr.update(visible=False), gr.update(visible=False), gr.update(visible=False),
+                    err_b, gr.update(interactive=True),
+                )
+                return
 
             _ap_log(f"🔍 الدفعة {b_idx}/{total_batches}: فحص ترجمات miraianime...")
             yield (
@@ -4218,13 +4262,13 @@ def _build_clear_flow(cfg, demo=None):
                 if isinstance(res_b[7], dict) and res_b[7].get("files"):
                     b_job = res_b[7]
                     last_job = b_job
-                if res_b[2] is not None:
+                if res_b[2] is not None and not isinstance(res_b[2], dict):
                     last_prev = res_b[2]
-                if res_b[5] is not None:
+                if res_b[5] is not None and not isinstance(res_b[5], dict):
                     last_vids = res_b[5]
-                if res_b[6] is not None:
+                if res_b[6] is not None and not isinstance(res_b[6], dict):
                     last_ass = res_b[6]
-                if res_b[14] is not None:
+                if res_b[14] is not None and not isinstance(res_b[14], dict):
                     last_en = res_b[14]
                 yield (
                     res_b[0],
@@ -4239,6 +4283,11 @@ def _build_clear_flow(cfg, demo=None):
                 continue
             if b_job.get("folder") and b_job["folder"] not in season_dirs:
                 season_dirs.append(b_job["folder"])
+
+            def _unwrap_str(val: Any, prev: str) -> str:
+                if isinstance(val, dict):
+                    val = val.get("value")
+                return str(val) if isinstance(val, str) and val else prev
 
             if any((d_on, m_on, uq_on, sw_on, fm_on, px_on, gf_on, uf_on)):
                 b_w, b_d, b_r, b_b = "", "", "", ""
@@ -4256,7 +4305,10 @@ def _build_clear_flow(cfg, demo=None):
                     upload_concurrency=u_conc_v,
                     send_tg_bot=bool(ap_bot_on), tg_bot_token=tg_bt, tg_bot_chat_id=tg_cid,
                 ):
-                    b_w, b_d, b_r, b_b = w_u or b_w, d_u or b_d, r_u or b_r, b_u or b_b
+                    b_w = _unwrap_str(w_u, b_w)
+                    b_d = _unwrap_str(d_u, b_d)
+                    b_r = _unwrap_str(r_u, b_r)
+                    b_b = _unwrap_str(b_u, b_b)
                     yield (
                         hud_u, log_u,
                         gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
