@@ -2,6 +2,11 @@
 # Start the batch tool on port 7860 (plus desktop noVNC on port 6080).
 cd "$(dirname "$0")"
 
+# تأكد من وجود ffsubsync لضبط توقيت الترجمة على حلقات الـ RAW تلقائياً
+if ! python3 -c "import ffsubsync" >/dev/null 2>&1; then
+  pip install -q "ffsubsync>=0.4.25" >/dev/null 2>&1 || true
+fi
+
 FORCE_KEYS=0
 SKIP_KEYS=0
 for arg in "$@"; do

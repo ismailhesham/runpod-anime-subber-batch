@@ -613,6 +613,109 @@ def auto_align_subtitle_entries(
     return shift_ms
 
 
+def auto_align_subtitle_to_audio(
+    target_entries: List[SubEntry],
+    video_path: str,
+    work_dir: str,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> int:
+    """Align external subtitles directly against RAW video audio via ffsubsync (only when video has no embedded English sub)."""
+    import shutil
+    import sys
+
+    if not target_entries or not video_path or not os.path.isfile(video_path):
+        return 0
+
+    dlg = [
+        e for e in target_entries
+        if not getattr(e, "keep_untranslated", False)
+        and getattr(e, "target_style", "") != "Signs"
+        and (int(e.end_ms) - int(e.start_ms)) >= 450
+        and int(e.start_ms) >= 12000
+        and str(getattr(e, "plain_text", "") or "").strip()
+    ]
+    if len(dlg) < 8:
+        return 0
+
+    os.makedirs(work_dir, exist_ok=True)
+    in_srt = os.path.join(work_dir, "ffsubsync_in.srt")
+    out_srt = os.path.join(work_dir, "ffsubsync_out.srt")
+
+    ssa_in = pysubs2.SSAFile()
+    for ev in dlg:
+        ssa_in.events.append(
+            pysubs2.SSAEvent(start=int(ev.start_ms), end=int(ev.end_ms), text=str(ev.plain_text))
+        )
+    ssa_in.save(in_srt, format_="srt")
+
+    exe = shutil.which("ffsubsync") or shutil.which("ffs")
+    base_cmd = [exe] if exe else [sys.executable, "-m", "ffsubsync"]
+    cmd = base_cmd + [video_path, "-i", in_srt, "-o", out_srt, "--max-offset-seconds", "60"]
+
+    if log_cb:
+        log_cb("🔊 فيديو RAW بدون ترجمة داخلية: جاري مطابقة توقيت الترجمة مع الصوت تلقائياً (ffsubsync)...")
+
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    except Exception as exc:
+        if log_cb:
+            log_cb(f"⚠️ تعذر تشغيل ffsubsync لضبط صوت الـ RAW ({exc}) — سيُستخدم التوقيت الحالي.")
+        return 0
+
+    if res.returncode != 0 or not os.path.isfile(out_srt):
+        if log_cb:
+            err_tail = (res.stderr or res.stdout or "").strip().splitlines()
+            detail = err_tail[-1] if err_tail else f"code {res.returncode}"
+            log_cb(f"⚠️ تعذر ضبط توقيت الـ RAW عبر ffsubsync ({detail}) — يمكنك استخدام الإزاحة اليدوية لو احتجت.")
+        return 0
+
+    try:
+        ssa_out = pysubs2.load(out_srt)
+    except Exception:
+        return 0
+
+    if len(ssa_out.events) != len(ssa_in.events) or not ssa_out.events:
+        return 0
+
+    old_starts = np.array([int(ev.start) for ev in ssa_in.events], dtype=np.float64)
+    new_starts = np.array([int(ev.start) for ev in ssa_out.events], dtype=np.float64)
+    deltas = new_starts - old_starts
+    median_ms = int(round(float(np.median(deltas))))
+    drift_ms = float(abs(deltas[-1] - deltas[0])) if len(deltas) >= 2 else 0.0
+
+    if abs(median_ms) > 65000:
+        if log_cb:
+            log_cb(f"⚠️ تم تجاهل إزاحة غير منطقية من ffsubsync ({median_ms / 1000.0:+.2f} ثانية).")
+        return 0
+
+    # Constant offset vs framerate drift handling (preserves all ASS styles, Signs, and multi-line formatting)
+    if drift_ms <= 450.0:
+        if abs(median_ms) < 250:
+            if log_cb:
+                log_cb("✓ التوقيت متطابق بالفعل مع صوت الـ RAW (لا يحتاج تعديل).")
+            return 0
+        shift_subtitle_entries(target_entries, median_ms)
+        if log_cb:
+            log_cb(f"⏱️ ضبط تلقائي لصوت الـ RAW: تم تحريك الترجمة {median_ms / 1000.0:+.2f} ثانية.")
+        return median_ms
+
+    slope, intercept = np.polyfit(old_starts, new_starts, 1)
+    if 0.90 <= float(slope) <= 1.10:
+        for ev in target_entries:
+            ns = max(0, int(round(float(slope) * int(ev.start_ms) + float(intercept))))
+            ne = max(ns + 200, int(round(float(slope) * int(ev.end_ms) + float(intercept))))
+            ev.start_ms = ns
+            ev.end_ms = ne
+        if log_cb:
+            log_cb(f"⏱️ ضبط تلقائي لصوت الـ RAW (مع معالجة فرق السرعة): إزاحة متوسطة {median_ms / 1000.0:+.2f} ثانية.")
+        return median_ms
+
+    shift_subtitle_entries(target_entries, median_ms)
+    if log_cb:
+        log_cb(f"⏱️ ضبط تلقائي لصوت الـ RAW: تم تحريك الترجمة {median_ms / 1000.0:+.2f} ثانية.")
+    return median_ms
+
+
 def _call_llm_json(
     system_prompt: str,
     user_payload: str,

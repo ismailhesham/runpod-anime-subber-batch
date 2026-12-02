@@ -56,6 +56,7 @@ from subtitles_ai import (
     _glossary_dir,
     _glossary_slug,
     auto_align_subtitle_entries,
+    auto_align_subtitle_to_audio,
     ensure_style_profile,
     extract_embedded_subtitle,
     learn_glossary_from_translation,
@@ -1591,8 +1592,11 @@ def step_batch_process(
             entries_m = parse_source_subtitles(str(target))
             if not entries_m:
                 raise ValueError(f"ملف الترجمة اليدوي للحلقة {gi_m} فاضي أو غير مقروء.")
-            if src_m and str(vid_m.resolve()) not in arabic_ready:
-                auto_align_subtitle_entries(entries_m, src_m, log_cb=cb)
+            if str(vid_m.resolve()) not in arabic_ready:
+                if src_m:
+                    auto_align_subtitle_entries(entries_m, src_m, log_cb=cb)
+                else:
+                    auto_align_subtitle_to_audio(entries_m, str(vid_m), work_dir=str(work_dir_m), log_cb=cb)
             manual_shift_ms = int(round(float(sub_offset_sec or 0.0) * 1000.0))
             if manual_shift_ms:
                 shift_subtitle_entries(entries_m, manual_shift_ms)
