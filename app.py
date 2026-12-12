@@ -519,6 +519,39 @@ def load_settings() -> Dict:
     return defaults
 
 
+HOST_KEY_PAIRS = [
+    ("Cloudflare R2 (مباشر للمشغل)", "r2"),
+    ("Dood / Playmogo", "dood"),
+    ("Mp4upload", "mp4upload"),
+    ("Streamwish", "streamwish"),
+    ("Filemoon", "filemoon"),
+    ("Pixeldrain", "pixeldrain"),
+    ("GoFile", "gofile"),
+    ("UpFiles", "upfiles"),
+    ("Uqload", "uqload"),
+]
+
+
+def _r2_has_creds(c: Dict[str, Any]) -> bool:
+    return all(
+        str(c.get(k, "") or "").strip()
+        for k in ("r2_account_id", "r2_access_key_id", "r2_secret_access_key", "r2_bucket", "r2_public_url")
+    )
+
+
+def _resolve_hosts_state(c: Dict[str, Any]) -> Tuple[Dict[str, bool], List[str]]:
+    saved_h = c.get("hosts") if isinstance(c.get("hosts"), dict) else {}
+    r2_ready = _r2_has_creds(c)
+    by_key = {
+        hk: bool(saved_h.get(hk, hk in ("dood", "mp4upload") or (hk == "r2" and r2_ready)))
+        for _, hk in HOST_KEY_PAIRS
+    }
+    if r2_ready and not c.get("r2_defaulted"):
+        by_key["r2"] = True
+    ap_list = [lbl for lbl, hk in HOST_KEY_PAIRS if by_key.get(hk)]
+    return by_key, ap_list
+
+
 def save_upload_keys(
     dood_key_v: str, dood_mirror_v: str,
     mp4_key_v: str, uq_key_v: str, uq_dom_v: str,
@@ -549,8 +582,6 @@ def save_upload_keys(
         cur["r2_bucket"] = r2_bkt_v.strip()
     if r2_pub_v is not None and r2_pub_v.strip():
         cur["r2_public_url"] = r2_pub_v.strip().rstrip("/")
-    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
     secrets_payload = {
         "DOODSTREAM_API_KEY": dood_key_v,
         "MP4UPLOAD_API_KEY": mp4_key_v,
@@ -575,6 +606,17 @@ def save_upload_keys(
     if (deepseek_key_v or "").strip():
         secrets_payload["DEEPSEEK_API_KEY"] = deepseek_key_v
     _persist_secrets(secrets_payload)
+    r2_ready_now = all(
+        str(secrets_payload.get(ek, "") or os.environ.get(ek, "")).strip()
+        for ek in ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET", "R2_PUBLIC_URL")
+    )
+    if r2_ready_now and not cur.get("r2_defaulted"):
+        hosts_cur = dict(cur.get("hosts") or {}) if isinstance(cur.get("hosts"), dict) else {}
+        hosts_cur["r2"] = True
+        cur["hosts"] = hosts_cur
+        cur["r2_defaulted"] = True
+    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
     if tgchan and (tg_bot_token_v or "").strip():
         try:
             tgchan.bot_save_config(tg_bot_token_v, tg_bot_chat_id_v)
@@ -620,6 +662,23 @@ def _cf_vault_call(vault_url: str, vault_user: str, vault_pass: str, action: str
 
 def _recall_tuple(msg: str):
     c = load_settings()
+    if _r2_has_creds(c) and not c.get("r2_defaulted"):
+        try:
+            cur_s = json.loads(SETTINGS_FILE.read_text(encoding="utf-8")) if SETTINGS_FILE.is_file() else {}
+        except Exception:
+            cur_s = {}
+        hosts_cur = dict(cur_s.get("hosts") or {}) if isinstance(cur_s.get("hosts"), dict) else {}
+        hosts_cur["r2"] = True
+        cur_s["hosts"] = hosts_cur
+        cur_s["r2_defaulted"] = True
+        try:
+            SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            SETTINGS_FILE.write_text(json.dumps(cur_s, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        c["hosts"] = hosts_cur
+        c["r2_defaulted"] = True
+    by_key, ap_list = _resolve_hosts_state(c)
     return (
         c.get("dood_api_key", ""),
         c.get("dood_mirror", "https://playmogo.com"),
@@ -643,6 +702,8 @@ def _recall_tuple(msg: str):
         c.get("cf_vault_user", ""),
         c.get("cf_vault_pass", ""),
         msg,
+        gr.update(value=by_key["r2"]),
+        gr.update(value=ap_list),
     )
 
 
@@ -903,6 +964,8 @@ def save_hosts_pref(
             "upfiles": bool(uf_on),
             "tg_bot": bool(tg_bot_on),
         }
+        if _r2_has_creds(load_settings()):
+            cur["r2_defaulted"] = True
         SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
         SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
@@ -3690,19 +3753,9 @@ def _build_clear_flow(cfg, demo=None):
         batch_size_ctrl = gr.Slider(1, 24, value=_clamp_batch_size(cfg.get("batch_size", BATCH_SIZE)), step=1, label="عدد الحلقات في الدفعة (الرفع يبدأ فور انتهاء الدفعة — الافتراضي 10، وحتى 24)")
         listed_source = gr.State("")
         _saved_hosts = cfg.get("hosts") or {}
-        _host_choices = ["Cloudflare R2 (مباشر للمشغل)", "Dood / Playmogo", "Mp4upload", "Streamwish", "Filemoon", "Pixeldrain", "GoFile", "UpFiles", "Uqload"]
-        _host_key_pairs = [
-            ("Cloudflare R2 (مباشر للمشغل)", "r2"),
-            ("Dood / Playmogo", "dood"),
-            ("Mp4upload", "mp4upload"),
-            ("Streamwish", "streamwish"),
-            ("Filemoon", "filemoon"),
-            ("Pixeldrain", "pixeldrain"),
-            ("GoFile", "gofile"),
-            ("UpFiles", "upfiles"),
-            ("Uqload", "uqload"),
-        ]
-        _default_ap_hosts = [lbl for lbl, hk in _host_key_pairs if _saved_hosts.get(hk, hk in ("dood", "mp4upload"))]
+        _resolved_hosts, _default_ap_hosts = _resolve_hosts_state(cfg)
+        _host_choices = [lbl for lbl, _ in HOST_KEY_PAIRS]
+        _host_key_pairs = HOST_KEY_PAIRS
         with gr.Accordion("🤖 خيارات الوضع الآلي الكامل (Auto-Pilot): السيرفرات والبوت وZIP", open=False):
             gr.Markdown("علّم على السيرفرات اللي عايز ترفع عليها أوتوماتيك في كل الدفعات (بتتزامن مع الخطوة 2):")
             ap_hosts = gr.CheckboxGroup(choices=_host_choices, value=_default_ap_hosts, label="سيرفرات الرفع التلقائي")
@@ -3801,16 +3854,16 @@ def _build_clear_flow(cfg, demo=None):
             extra_480p = gr.Checkbox(value=bool(cfg.get("extra_480p", True)), label="📱 استخراج جودة 480p بعد الحرق")
         gr.Markdown("**الرفع التلقائي على السيرفرات:** علّم على السيرفرات اللي عايز ترفع عليها وتستخرج روابط التضمين والتحميل تلقائياً بعد الحرق:")
         with gr.Row():
-            r2 = gr.Checkbox(value=bool(_saved_hosts.get("r2", False)), label="☁️ Cloudflare R2 (مشاهدة مباشرة للمشغل)")
-            dood = gr.Checkbox(value=bool(_saved_hosts.get("dood", True)), label="Dood / Playmogo")
-            mp4upload = gr.Checkbox(value=bool(_saved_hosts.get("mp4upload", True)), label="Mp4upload")
-            uqload = gr.Checkbox(value=bool(_saved_hosts.get("uqload", False)), label="Uqload")
-            streamwish = gr.Checkbox(value=bool(_saved_hosts.get("streamwish", False)), label="Streamwish")
+            r2 = gr.Checkbox(value=bool(_resolved_hosts["r2"]), label="☁️ Cloudflare R2 (مشاهدة مباشرة للمشغل)")
+            dood = gr.Checkbox(value=bool(_resolved_hosts["dood"]), label="Dood / Playmogo")
+            mp4upload = gr.Checkbox(value=bool(_resolved_hosts["mp4upload"]), label="Mp4upload")
+            uqload = gr.Checkbox(value=bool(_resolved_hosts["uqload"]), label="Uqload")
+            streamwish = gr.Checkbox(value=bool(_resolved_hosts["streamwish"]), label="Streamwish")
         with gr.Row():
-            filemoon = gr.Checkbox(value=bool(_saved_hosts.get("filemoon", False)), label="Filemoon")
-            pixeldrain = gr.Checkbox(value=bool(_saved_hosts.get("pixeldrain", False)), label="Pixeldrain (مباشر)")
-            gofile = gr.Checkbox(value=bool(_saved_hosts.get("gofile", False)), label="GoFile (تحميل)")
-            upfiles = gr.Checkbox(value=bool(_saved_hosts.get("upfiles", False)), label="UpFiles (تحميل + ربح)")
+            filemoon = gr.Checkbox(value=bool(_resolved_hosts["filemoon"]), label="Filemoon")
+            pixeldrain = gr.Checkbox(value=bool(_resolved_hosts["pixeldrain"]), label="Pixeldrain (مباشر)")
+            gofile = gr.Checkbox(value=bool(_resolved_hosts["gofile"]), label="GoFile (تحميل)")
+            upfiles = gr.Checkbox(value=bool(_resolved_hosts["upfiles"]), label="UpFiles (تحميل + ربح)")
             tg_bot_send = gr.Checkbox(value=bool(_saved_hosts.get("tg_bot", True)), label="🤖 إرسال الروابط للبوت (بدون أكواد)")
             tg_upload = gr.Checkbox(value=bool(tgchan and tgchan.is_ready()), label="تيليجرام فيديو (Telethon)")
         upload_conc = gr.Slider(1, 10, value=min(10, max(1, int(cfg.get("upload_concurrency", 5)))), step=1, label="⚡ عدد الحلقات المرفوعة بالتوازي على نفس السيرفر (يخلّص السيرفر كله قبل ما ينقل للي بعده)")
@@ -4116,19 +4169,35 @@ def _build_clear_flow(cfg, demo=None):
         r2_account_id, r2_access_key, r2_secret_key, r2_bucket, r2_public_url,
     ]
     cf_inputs = [cf_vault_url, cf_vault_user, cf_vault_pass]
-    recall_outputs = key_inputs + cf_inputs + [save_keys_status]
-    save_keys_btn.click(save_upload_keys, key_inputs, [save_keys_status], queue=False)
+    recall_outputs = key_inputs + cf_inputs + [save_keys_status, r2, ap_hosts]
+
+    def _ui_save_upload_keys(*args):
+        msg = save_upload_keys(*args)
+        by_key, ap_list = _resolve_hosts_state(load_settings())
+        return msg, gr.update(value=by_key["r2"]), gr.update(value=ap_list)
+
+    def _ui_cf_vault_push(*args):
+        msg = cf_vault_push(*args)
+        by_key, ap_list = _resolve_hosts_state(load_settings())
+        return msg, gr.update(value=by_key["r2"]), gr.update(value=ap_list)
+
+    save_keys_btn.click(_ui_save_upload_keys, key_inputs, [save_keys_status, r2, ap_hosts], queue=False)
     cf_pull_btn.click(cf_vault_pull, cf_inputs, recall_outputs, queue=False)
-    cf_push_btn.click(cf_vault_push, cf_inputs + key_inputs, [save_keys_status], queue=False)
+    cf_push_btn.click(_ui_cf_vault_push, cf_inputs + key_inputs, [save_keys_status, r2, ap_hosts], queue=False)
     recall_keys_btn.click(recall_all_keys, [], recall_outputs, queue=False)
     import_secrets_up.change(import_secrets_json, [import_secrets_up], recall_outputs, queue=False)
     export_keys_btn.click(export_secrets_package, key_inputs, [export_secrets_out, export_env_box, save_keys_status], queue=False)
     if demo is not None:
         demo.load(recall_all_keys, [], recall_outputs, queue=False)
 
-    def _sync_ap_hosts_to_step2(selected_hosts, tg_bot_val):
+    step2_sync_cbs = [r2, dood, mp4upload, streamwish, filemoon, pixeldrain, gofile, upfiles, uqload]
+
+    def _sync_ap_hosts_to_step2(selected_hosts, tg_bot_val, *cur_flags):
         sel = set(selected_hosts or [])
-        flags = [lbl in sel for lbl, _ in _host_key_pairs]
+        target_flags = [lbl in sel for lbl, _ in _host_key_pairs]
+        cur_bools = [bool(x) for x in cur_flags]
+        if target_flags == cur_bools:
+            return (gr.skip(),) * len(_host_key_pairs)
         by_key = {hk: (lbl in sel) for lbl, hk in _host_key_pairs}
         save_hosts_pref(
             by_key["dood"], by_key["mp4upload"], by_key["uqload"],
@@ -4136,17 +4205,39 @@ def _build_clear_flow(cfg, demo=None):
             by_key["gofile"], by_key["upfiles"], bool(tg_bot_val),
             r2_on=by_key["r2"],
         )
-        return tuple(flags)
+        return tuple(
+            target_flags[i] if target_flags[i] != cur_bools[i] else gr.skip()
+            for i in range(len(_host_key_pairs))
+        )
 
     ap_hosts.change(
         _sync_ap_hosts_to_step2,
-        [ap_hosts, tg_bot_send],
-        [r2, dood, mp4upload, streamwish, filemoon, pixeldrain, gofile, upfiles, uqload],
+        [ap_hosts, tg_bot_send] + step2_sync_cbs,
+        step2_sync_cbs,
         queue=False,
     )
     host_pref_cbs = [dood, mp4upload, uqload, streamwish, filemoon, pixeldrain, gofile, upfiles, tg_bot_send, r2]
+
+    def _sync_step2_to_ap_hosts(d_on, m_on, u_on, s_on, f_on, p_on, g_on, uf_on, tg_bot_on, r2_on, cur_ap_hosts):
+        save_hosts_pref(d_on, m_on, u_on, s_on, f_on, p_on, g_on, uf_on, tg_bot_on, r2_on=r2_on)
+        by_key = {
+            "r2": bool(r2_on),
+            "dood": bool(d_on),
+            "mp4upload": bool(m_on),
+            "uqload": bool(u_on),
+            "streamwish": bool(s_on),
+            "filemoon": bool(f_on),
+            "pixeldrain": bool(p_on),
+            "gofile": bool(g_on),
+            "upfiles": bool(uf_on),
+        }
+        target_ap = [lbl for lbl, hk in _host_key_pairs if by_key[hk]]
+        if set(target_ap) == set(cur_ap_hosts or []):
+            return gr.skip()
+        return gr.update(value=target_ap)
+
     for _hcb in host_pref_cbs:
-        _hcb.change(save_hosts_pref, host_pref_cbs, [], queue=False)
+        _hcb.change(_sync_step2_to_ap_hosts, host_pref_cbs + [ap_hosts], [ap_hosts], queue=False)
 
     upload_args = [
         job,

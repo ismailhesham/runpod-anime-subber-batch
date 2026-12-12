@@ -20,7 +20,11 @@ ProgressCallback = Callable[[float, str, str], None]
 XFS_HOSTS: Dict[str, Dict[str, Any]] = {
     "dood": {
         "label": "Dood / Playmogo",
-        "server_endpoints": ("https://doodapi.co/api/upload/server",),
+        "server_endpoints": (
+            "https://doodapi.co/api/upload/server",
+            "https://doodapi.com/api/upload/server",
+            "https://doodstream.com/api/upload/server",
+        ),
         "default_domain": "https://playmogo.com",
         "auth_field": "api_key",
         "query_key": True,
@@ -160,16 +164,20 @@ def upload_to_xfs_host(
         endpoints.insert(0, f"{domain}/api/upload/server")
 
     server_data: Dict[str, Any] = {}
+    last_bad_data: Dict[str, Any] = {}
     last_err: Optional[Exception] = None
     for ep in endpoints:
         try:
-            server_data = _http_get_json(f"{ep}?key={urllib.parse.quote(key)}")
-            if server_data.get("status") == 200 and server_data.get("result"):
+            cand = _http_get_json(f"{ep}?key={urllib.parse.quote(key)}")
+            if isinstance(cand, dict) and cand.get("status") == 200 and cand.get("result"):
+                server_data = cand
                 break
+            if isinstance(cand, dict) and cand:
+                last_bad_data = cand
         except Exception as exc:
             last_err = exc
     if server_data.get("status") != 200 or not server_data.get("result"):
-        raise RuntimeError(f"{label} server error: {server_data or last_err}")
+        raise RuntimeError(f"{label} server error: {last_bad_data or last_err}")
 
     upload_url = str(server_data["result"]).strip()
     if spec["query_key"] and "?" not in upload_url:
