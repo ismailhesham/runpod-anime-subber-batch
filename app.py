@@ -67,6 +67,7 @@ from subtitles_ai import (
     shift_subtitle_entries,
     transcribe_with_whisper,
     translate_entries,
+    whisper_prompt_from_glossary,
     write_responsive_ass,
 )
 
@@ -152,12 +153,69 @@ ensure_style_profile()
 
 
 SERIES_NEW_OPT = "➕ أنمي جديد — اكتب الاسم بنفسك"
+_REMOTE_SERIES_CACHE: Dict[str, Any] = {"ts": 0.0, "names": []}
 
 
-def list_saved_series() -> List[Tuple[str, str]]:
-    """(label, value) choices for every saved per-series glossary, newest first.
-    Runs after the Drive restore at startup, so a fresh pod still lists his anime."""
+def _resolve_series_name(selected_series: Any, typed_series: Any) -> str:
+    sel = str(selected_series or "").strip()
+    typed = str(typed_series or "").strip()
+    if not sel or sel == SERIES_NEW_OPT:
+        return typed
+    return sel
+
+
+def _fetch_remote_series_names(force: bool = False) -> List[str]:
+    now_t = time.monotonic()
+    if not force and (now_t - float(_REMOTE_SERIES_CACHE.get("ts", 0.0))) < 120.0:
+        return list(_REMOTE_SERIES_CACHE.get("names") or [])
+
+    names: List[str] = []
+    # 1) Cloudflare Vault KV glossaries (auto-restores glossaries onto fresh pods)
+    try:
+        import vault_cli
+        if force or not list(_glossary_dir().glob("*.json")):
+            vault_cli.sync_glossaries_pull(_glossary_dir())
+        for item in vault_cli.fetch_remote_series_list():
+            if isinstance(item, dict) and str(item.get("series") or "").strip():
+                names.append(str(item["series"]).strip())
+    except Exception:
+        pass
+
+    # 2) Optional WordPress site REST anime list (if WP_SITE_URL is saved in settings/env)
+    try:
+        wp_url = os.environ.get("WP_SITE_URL", "").strip()
+        if not wp_url and SETTINGS_FILE.is_file():
+            wp_url = str(json.loads(SETTINGS_FILE.read_text(encoding="utf-8")).get("wp_site_url", "")).strip()
+        if wp_url:
+            import urllib.request as _ureq
+            req = _ureq.Request(
+                wp_url.rstrip("/") + "/wp-json/wp/v2/anime?per_page=100&_fields=title",
+                headers={"User-Agent": "Animerza-Batch-Subber/1.0"},
+            )
+            with _ureq.urlopen(req, timeout=8) as resp:
+                rows = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(rows, list):
+                    for r in rows:
+                        ttl = html.unescape(str(((r.get("title") or {}).get("rendered") or "")).strip())
+                        if ttl:
+                            names.append(ttl)
+    except Exception:
+        pass
+
+    _REMOTE_SERIES_CACHE["ts"] = now_t
+    _REMOTE_SERIES_CACHE["names"] = names
+    return names
+
+
+def list_saved_series(force_remote: bool = False) -> List[Tuple[str, str]]:
+    """(label, value) choices for every saved per-series glossary + remote Vault/WordPress + local outputs."""
     out: List[Tuple[str, str]] = []
+    known: set[str] = set()
+    try:
+        remote_names = _fetch_remote_series_names(force=force_remote)
+    except Exception:
+        remote_names = []
+
     try:
         gdir = _glossary_dir()
         if gdir.is_dir():
@@ -171,12 +229,16 @@ def list_saved_series() -> List[Tuple[str, str]]:
                     pass
                 if not name:
                     name = fp.stem.replace("_", " ").strip().title()
-                if name:
+                if name and name.casefold() not in known:
                     out.append((f"📚 {name}", name))
+                    known.add(name.casefold())
     except Exception:
         pass
+    for rname in remote_names:
+        if rname and rname.casefold() not in known:
+            out.append((f"☁️ {rname}", rname))
+            known.add(rname.casefold())
     # Include the actual output library even when no glossary exists yet.
-    known = {value.casefold() for _, value in out}
     if STORAGE_ROOT.is_dir():
         for folder in sorted(STORAGE_ROOT.iterdir(), key=lambda p: p.name.casefold()):
             if folder.is_dir() and not folder.name.startswith("_") and folder.name.casefold() not in known:
@@ -1651,11 +1713,21 @@ def step_batch_process(
                         cb(f"⚠️ {ep_label_p}: تعذر حفظ نسخة الترجمة الإنجليزية للتحميل: {keep_exc}")
             if source_sub_p is None:
                 is_raw_whisper_p = True
+                _existing_g = glossary_box.get("val")
+                if not _existing_g and series_name.strip():
+                    _gp = _glossary_dir() / f"{_glossary_slug(series_name)}.json"
+                    if _gp.is_file():
+                        try:
+                            _existing_g = json.loads(_gp.read_text(encoding="utf-8"))
+                        except Exception:
+                            _existing_g = None
+                _w_prompt = whisper_prompt_from_glossary(series_name, _existing_g)
                 source_sub_p = transcribe_with_whisper(
                     str(vid_p),
                     str(work_dir_p / "whisper.srt"),
                     model_size=whisper_model,
                     log_cb=cb,
+                    initial_prompt=_w_prompt,
                 )
 
             entries_p = parse_source_subtitles(source_sub_p)
@@ -3430,10 +3502,15 @@ def _build_clear_flow(cfg, demo=None):
     with gr.Column(elem_classes=["ippo-step-card","arena-card","ippo-s1"]) as source_group:
         gr.HTML(_ippo_title(1,"WEIGH-IN","اختار الحلقات وحمّلها"))
         series_picker = gr.Dropdown(choices=[(SERIES_NEW_OPT, SERIES_NEW_OPT)] + list_saved_series(), value=SERIES_NEW_OPT, label="اختار أنمي موجود أو أنمي جديد", interactive=True)
-        refresh_series = gr.Button("حدّث قائمة الأنمي", size="sm")
-        series = gr.Textbox(label="اسم الأنمي الجديد", placeholder="مثال: Bleach", interactive=True, visible=(series_picker.value == SERIES_NEW_OPT))
-        series_picker.change(lambda value: gr.update(visible=value == SERIES_NEW_OPT), [series_picker], [series], queue=False)
-        refresh_series.click(lambda: gr.update(choices=[(SERIES_NEW_OPT, SERIES_NEW_OPT)] + list_saved_series()), outputs=[series_picker], queue=False)
+        refresh_series = gr.Button("حدّث قائمة الأنمي (من الكاش و Cloudflare وموقعك)", size="sm")
+        series = gr.Textbox(label="اسم الأنمي الجديد", placeholder="مثال: Bleach", interactive=True, visible=True)
+        series_picker.change(lambda value: gr.update(visible=(not value or value == SERIES_NEW_OPT)), [series_picker], [series], queue=False)
+        def _refresh_series_picker(cur_val):
+            opts = [(SERIES_NEW_OPT, SERIES_NEW_OPT)] + list_saved_series(force_remote=True)
+            valid_vals = {v for _, v in opts}
+            keep_v = cur_val if cur_val in valid_vals else SERIES_NEW_OPT
+            return gr.update(choices=opts, value=keep_v), gr.update(visible=(keep_v == SERIES_NEW_OPT))
+        refresh_series.click(_refresh_series_picker, inputs=[series_picker], outputs=[series_picker, series], queue=False)
         source = gr.Textbox(label="روابط التورنت، رابط في كل سطر", lines=2)
         link_1080 = gr.State("")
         link_720 = gr.State("")
@@ -3683,7 +3760,7 @@ def _build_clear_flow(cfg, demo=None):
     hidden_archive = gr.State(None)
     hidden_archive_text = gr.State(None)
     def download_source(src, link1080, link720, selected, mapping, anime, file_value, selected_series, pos=0, bsz=BATCH_SIZE):
-        anime = anime if selected_series == SERIES_NEW_OPT else selected_series
+        anime = _resolve_series_name(selected_series, anime)
         bsz_n = _clamp_batch_size(bsz)
         try:
             resolved = _wizard_source_text(src, file_value)
@@ -3739,7 +3816,7 @@ def _build_clear_flow(cfg, demo=None):
     picks.change(invalidate,outputs=[manifest,choices,next_button])
     local_file.change(invalidate,outputs=[manifest,choices,next_button])
     def run(items, selection, anime, provider_v, key_v, model_v, base_v, codec_v, cq_v, count_v, logo_v, selected_series, q720_v, q480_v, preset_v, offset_v):
-        anime = anime if selected_series == SERIES_NEW_OPT else selected_series
+        anime = _resolve_series_name(selected_series, anime)
         if not items:
             raise gr.Error("حمّل الملفات الأول.")
         key_v = (key_v or "").strip() or load_settings().get("api_key", "")
@@ -3921,7 +3998,7 @@ def _build_clear_flow(cfg, demo=None):
                      source_group, subtitle_group, processing_group, result_group, wipe_confirm, status, next_button, download,
                      batch_pos, batch_go, mirai_note, start]
     def finish_season_zips(job_state, anime, selected_series, use_uf, use_gf, use_px, uf_k, gf_tok, px_k, wipe_eps):
-        anime_eff = (anime if selected_series == SERIES_NEW_OPT else selected_series) or ""
+        anime_eff = _resolve_series_name(selected_series, anime)
         s_dot = dotted_core(anime_eff)
         cur_folder = (job_state or {}).get("folder") or ""
         if not s_dot and cur_folder:
@@ -4119,7 +4196,7 @@ def _build_clear_flow(cfg, demo=None):
         d_key, d_mir, m_key, u_key, u_dom, s_key, f_key, p_key, g_tok, uf_key, u_conc_v,
         tg_bt, tg_cid, zip_uf_on, zip_gf_on, zip_px_on,
     ):
-        anime_eff = anime if selected_series == SERIES_NEW_OPT else selected_series
+        anime_eff = _resolve_series_name(selected_series, anime)
         try:
             resolved = _wizard_source_text(src, uploaded)
         except ValueError as exc:

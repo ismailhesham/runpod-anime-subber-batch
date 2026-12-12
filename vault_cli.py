@@ -38,7 +38,10 @@ SECRET_KEYS = (
 SETTING_MAP = {
     "DOOD_MIRROR": "dood_mirror",
     "UQLOAD_DOMAIN": "uqload_domain",
+    "WP_SITE_URL": "wp_site_url",
 }
+
+GLOSSARY_DIR = Path(os.environ.get("RUNPOD_GLOSSARY_ROOT", "/workspace/glossaries"))
 
 
 def _read_json(path: Path) -> Dict[str, Any]:
@@ -72,6 +75,7 @@ def call_worker(
     password: str,
     action: str,
     keys: Dict[str, str] | None = None,
+    extra: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     url = (vault_url or DEFAULT_VAULT_URL).strip().rstrip("/")
     payload: Dict[str, Any] = {
@@ -81,6 +85,8 @@ def call_worker(
     }
     if keys is not None:
         payload["keys"] = keys
+    if extra:
+        payload.update(extra)
 
     req = urllib.request.Request(
         url,
@@ -146,6 +152,76 @@ def save_pulled_keys(
         _write_json_secure(SETTINGS_FILE, settings, secret=False)
 
     return loaded_secrets, loaded_settings
+
+
+def _saved_vault_creds() -> tuple[str, str, str] | None:
+    secrets = _read_json(SECRETS_FILE)
+    url = (os.environ.get("CF_VAULT_URL") or str(secrets.get("CF_VAULT_URL") or "") or DEFAULT_VAULT_URL).strip().rstrip("/")
+    user = (os.environ.get("CF_VAULT_USER") or str(secrets.get("CF_VAULT_USER") or "")).strip()
+    pw = (os.environ.get("CF_VAULT_PASS") or str(secrets.get("CF_VAULT_PASS") or "")).strip()
+    if url and user and pw:
+        return url, user, pw
+    return None
+
+
+def fetch_remote_series_list() -> list[dict[str, Any]]:
+    creds = _saved_vault_creds()
+    if not creds:
+        return []
+    url, user, pw = creds
+    try:
+        res = call_worker(url, user, pw, "glossaries_list")
+        items = res.get("glossaries")
+        return items if isinstance(items, list) else []
+    except Exception:
+        return []
+
+
+def pull_glossary(slug: str) -> Dict[str, Any] | None:
+    creds = _saved_vault_creds()
+    if not creds or not slug:
+        return None
+    url, user, pw = creds
+    try:
+        res = call_worker(url, user, pw, "glossary_get", extra={"slug": slug})
+        g = res.get("glossary")
+        return g if isinstance(g, dict) else None
+    except Exception:
+        return None
+
+
+def push_glossary(slug: str, glossary: Dict[str, Any]) -> bool:
+    creds = _saved_vault_creds()
+    if not creds or not slug or not isinstance(glossary, dict):
+        return False
+    url, user, pw = creds
+    try:
+        call_worker(url, user, pw, "glossary_set", extra={"slug": slug, "glossary": glossary})
+        return True
+    except Exception:
+        return False
+
+
+def sync_glossaries_pull(glossary_dir: Path = GLOSSARY_DIR, max_fetch: int = 80) -> int:
+    items = fetch_remote_series_list()
+    if not items:
+        return 0
+    glossary_dir.mkdir(parents=True, exist_ok=True)
+    pulled = 0
+    for item in items[:max_fetch]:
+        if not isinstance(item, dict):
+            continue
+        slug = str(item.get("slug") or "").strip()
+        if not slug:
+            continue
+        target = glossary_dir / f"{slug}.json"
+        if target.is_file():
+            continue
+        g = pull_glossary(slug)
+        if g:
+            _write_json_secure(target, g, secret=False)
+            pulled += 1
+    return pulled
 
 
 def _prompt_credentials(
@@ -265,6 +341,9 @@ def main() -> int:
         print(f"✅ تم سحب {len(loaded_secrets)} مفتاح بنجاح: {', '.join(loaded_secrets)}")
         if loaded_settings:
             print(f"⚙️ إعدادات إضافية: {', '.join(f'{k}={v}' for k, v in loaded_settings.items())}")
+        pulled_gl = sync_glossaries_pull()
+        if pulled_gl:
+            print(f"📚 تم استعادة {pulled_gl} قاموس أنمي من Cloudflare KV.")
         print(f"💾 اتحفظوا في {SECRETS_FILE}")
         return 0
 

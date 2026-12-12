@@ -254,6 +254,12 @@ def _safe_font(font_name: str) -> str:
 def _build_celestial_system_prompt(series_name: str = "", glossary: Optional[Dict] = None) -> str:
     prof = ensure_style_profile()
     rules_txt = "\n".join(f"- {r}" for r in prof.get("linguistic_rules", []))
+    idioms = prof.get("avoid_literal_idioms") or {}
+    idioms_txt = ""
+    if isinstance(idioms, dict) and idioms:
+        idioms_txt = "\n\n### تجنب الترجمة الحرفية لهذه التعبيرات الشائعة:\n" + "\n".join(
+            f"- {k} ← {v}" for k, v in list(idioms.items())[:15]
+        )
     examples = prof.get("few_shot_examples", [])
     ex_lines = []
     for item in examples[:24]:
@@ -263,7 +269,7 @@ def _build_celestial_system_prompt(series_name: str = "", glossary: Optional[Dic
     glossary_block = ""
     if glossary and any(glossary.get(k) for k in ("names", "transliterate", "translate")):
         glossary_block = (
-            "\n\n### المعتَمَد الإلزامي لقاموس هذا الأنمي (التزم به حرفياً لتوحيد الأسماء والمصطلحات):\n"
+            "\n\n### المعتَمَد الإلزامي لقاموس هذا الأنمي (التزم به حرفياً، واحترم جنس الشخصية m=مذكر / f=مؤنث في الضمائر والأفعال):\n"
             + json.dumps(
                 {
                     "series": series_name or glossary.get("series", ""),
@@ -279,21 +285,22 @@ def _build_celestial_system_prompt(series_name: str = "", glossary: Optional[Dic
         glossary_block = f"\n\n### سياق العمل: هذا الحوار من أنمي «{series_name.strip()}». وحّد كتابة أسماء الشخصيات والتقنيات بدقة."
 
     return f"""أنت مترجم أنمي عربي محترف تحاكي البصمة اللغوية والأسلوبية لفريق Celestial-Dragons بدقة 95%+.
-مهمتك ترجمة مصفوفة JSON من الجمل (من الإنجليزية أو اليابانية المفرّغة صوتياً) إلى العربية الفصحى الأدبية المكثفة.
+مهمتك ترجمة عناصر "items" في الحمولة المرسلة (من الإنجليزية أو اليابانية المفرّغة صوتياً) إلى العربية الفصحى الأدبية المكثفة.
 
 ### القواعد الصارمة لأسلوب المترجم:
 {rules_txt}
+- إذا وُجد حقل "context_before" فهو لقراءة السياق وضبط التذكير والتأنيث فقط — لا تُعد ترجمته ولا تُدرج معرّفاته في الناتج.
 - ممنوع تماماً استخدام كسر السطر (\\N) داخل جمل الحوار العادي؛ اجعل الصياغة مكثفة ورشيقة في سطر واحد متماسك.
 - للستايل "Narrator" أو "Narrator - Top": استخدم سرداً أدبياً فخيماً.
 - للستايل "OP-Ara" أو "ED-Ara": استخدم صياغة شاعرية غنائية موزونة.
 - للستايل "Signs": اجعل الترجمة موجزة جداً كعنوان لافتة أو اسم مكان أو تقنية دون حشو.
-- تجنب الأخطاء النحوية الشائعة (مثل: اكتب «لم يبقَ» وليس «لم يبقى»، «وحدكِ» وليس «وحدكي»).
+- تجنب الأخطاء النحوية الشائعة (مثل: اكتب «لم يبقَ» وليس «لم يبقى»، «وحدكِ» وليس «وحدكي»).{idioms_txt}
 
 ### نماذج مرجعية حية من أسلوب المترجم في الصياغة وعلامات الترقيم:
 {examples_txt}{glossary_block}
 
 ### صيغة الإخراج الإلزامية:
-أرجع كائن JSON صالحاً فقط (بدون أي شرح أو علامات markdown) يربط كل مفتاح "id" (كنص) بترجمته العربية النهائية."""
+أرجع كائن JSON صالحاً فقط (بدون أي شرح أو علامات markdown) يحتوي على كل مفتاح "id" موجود في "items" وقيمته الترجمة العربية النهائية كاملة دون إسقاط أو دمج أي سطر."""
 
 
 def probe_embedded_subtitles(video_path: str) -> Optional[Tuple[int, str]]:
@@ -405,6 +412,7 @@ def transcribe_with_whisper(
     out_srt_path: str,
     model_size: str = "large-v3",
     log_cb: Optional[Callable[[str], None]] = None,
+    initial_prompt: str = "",
 ) -> str:
     from faster_whisper import WhisperModel
 
@@ -431,13 +439,15 @@ def transcribe_with_whisper(
     whisper_cache = os.environ.get("WHISPER_CACHE_DIR", "/workspace/models/whisper")
     os.makedirs(whisper_cache, exist_ok=True)
     model = WhisperModel(model_size, device=device, compute_type=compute_type, download_root=whisper_cache)
-    segments, info = model.transcribe(
-        audio_array,
-        beam_size=5,
-        vad_filter=True,
-        word_timestamps=True,
-        condition_on_previous_text=False,
-    )
+    t_kwargs: Dict = {
+        "beam_size": 5,
+        "vad_filter": True,
+        "word_timestamps": True,
+        "condition_on_previous_text": False,
+    }
+    if (initial_prompt or "").strip():
+        t_kwargs["initial_prompt"] = initial_prompt.strip()[:450]
+    segments, info = model.transcribe(audio_array, **t_kwargs)
     if log_cb:
         log_cb(f"Detected audio language: {info.language} ({info.language_probability:.2f})")
 
@@ -688,6 +698,26 @@ def auto_align_subtitle_to_audio(
             log_cb(f"⚠️ تم تجاهل إزاحة غير منطقية من ffsubsync ({median_ms / 1000.0:+.2f} ثانية).")
         return 0
 
+    # Split-half check: handles mid-episode commercial breaks / Eyecatch shifts between 1st & 2nd halves
+    if len(deltas) >= 16 and (int(old_starts[-1]) - int(old_starts[0])) >= 600000:
+        mid_ms = max(600000, int(0.5 * (int(old_starts[0]) + int(old_starts[-1]))))
+        mask1 = old_starts < mid_ms
+        mask2 = old_starts >= mid_ms
+        if int(np.sum(mask1)) >= 6 and int(np.sum(mask2)) >= 6:
+            d1 = int(round(float(np.median(deltas[mask1]))))
+            d2 = int(round(float(np.median(deltas[mask2]))))
+            if abs(d2 - d1) >= 800 and abs(d1) <= 65000 and abs(d2) <= 65000:
+                for ev in target_entries:
+                    delta = d1 if int(ev.start_ms) < mid_ms else d2
+                    ev.start_ms = max(0, int(ev.start_ms) + delta)
+                    ev.end_ms = max(ev.start_ms + 200, int(ev.end_ms) + delta)
+                if log_cb:
+                    log_cb(
+                        f"⏱️ ضبط ذكي على جزئين (تجاوز الفاصل الإعلاني): "
+                        f"النصف الأول {d1 / 1000.0:+.2f} ث، النصف الثاني {d2 / 1000.0:+.2f} ث."
+                    )
+                return int(round(0.5 * (d1 + d2)))
+
     # Constant offset vs framerate drift handling (preserves all ASS styles, Signs, and multi-line formatting)
     if drift_ms <= 450.0:
         if abs(median_ms) < 250:
@@ -803,9 +833,28 @@ def _glossary_slug(series_name: str) -> str:
 def save_series_glossary(series_name: str, glossary_data: Dict, glossary_root: Optional[Path] = None) -> str:
     root = glossary_root or _glossary_dir()
     root.mkdir(parents=True, exist_ok=True)
-    path = root / f"{_glossary_slug(series_name)}.json"
+    slug = _glossary_slug(series_name)
+    path = root / f"{slug}.json"
     path.write_text(json.dumps(glossary_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    if glossary_root is None:
+        try:
+            import vault_cli
+            vault_cli.push_glossary(slug, glossary_data)
+        except Exception:
+            pass
     return str(path)
+
+
+def whisper_prompt_from_glossary(series_name: str = "", glossary: Optional[Dict] = None) -> str:
+    parts: List[str] = []
+    if series_name.strip():
+        parts.append(series_name.strip())
+    if isinstance(glossary, dict):
+        for k in list((glossary.get("names") or {}).keys())[:25]:
+            ks = str(k).strip()
+            if ks:
+                parts.append(ks)
+    return ", ".join(parts)
 
 
 def learn_glossary_from_translation(
@@ -836,7 +885,7 @@ def learn_glossary_from_translation(
     sys_p = f"""أنت محرّر قواميس ترجمة أنمي بأسلوب فريق Celestial-Dragons (چ لصوت j و ڤ لصوت v).
 من أزواج (النص الأصلي ↔ الترجمة العربية النهائية) للأنمي «{series_name or 'غير محدد'}» استخرج فقط الأعلام والتقنيات والرتب والمفاهيم الخاصة كما تُرجمت فعلياً، وأرجع JSON فقط بهذا الهيكل:
 {{
-  "names": {{"SourceName": "الاسم بالعربية"}},
+  "names": {{"SourceName": {{"ar": "الاسم بالعربية", "gender": "m أو f أو u"}}}},
   "transliterate": {{"SpecialTerm": "المصطلح بنطقه مع ال"}},
   "translate": {{"WorldConcept": "الترجمة الفصيحة"}}
 }}
@@ -860,9 +909,14 @@ def learn_glossary_from_translation(
             new_items = extracted.get(section) or {}
             if isinstance(new_items, dict):
                 for k, v in new_items.items():
-                    k_s, v_s = str(k).strip(), str(v).strip()
-                    if k_s and v_s and k_s not in merged[section]:
-                        merged[section][k_s] = v_s
+                    k_s = str(k).strip()
+                    if not k_s or k_s in merged[section]:
+                        continue
+                    if isinstance(v, dict) and str(v.get("ar", "")).strip():
+                        merged[section][k_s] = {"ar": str(v["ar"]).strip(), "gender": str(v.get("gender", "u")).strip() or "u"}
+                        added += 1
+                    elif str(v).strip():
+                        merged[section][k_s] = str(v).strip()
                         added += 1
         if added:
             save_series_glossary(series_name, merged)
@@ -895,6 +949,14 @@ def load_or_extract_series_glossary(
         "translate": {},
         "keep_honorifics": True,
     }
+    if not g_path.is_file() and series_name.strip():
+        try:
+            import vault_cli
+            remote_g = vault_cli.pull_glossary(_glossary_slug(series_name))
+            if isinstance(remote_g, dict) and any(remote_g.get(s) for s in ("names", "transliterate", "translate")):
+                g_path.write_text(json.dumps(remote_g, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
     if g_path.is_file():
         try:
             existing.update(json.loads(g_path.read_text(encoding="utf-8")))
@@ -905,7 +967,7 @@ def load_or_extract_series_glossary(
         for section in ("names", "transliterate", "translate"):
             t_items = template.get(section) or {}
             if isinstance(t_items, dict):
-                existing[section].update({str(k): str(v) for k, v in t_items.items()})
+                existing[section].update({str(k): v for k, v in t_items.items() if v})
 
     if g_path.is_file() and any(existing.get(s) for s in ("names", "transliterate", "translate")):
         if log_cb:
@@ -928,7 +990,7 @@ def load_or_extract_series_glossary(
     sys_p = f"""أنت خبير أنمي ومحرّر قواميس ترجمة احترافية بأسلوب فريق Celestial-Dragons (استخدم چ لصوت j و ڤ لصوت v).
 استخرج من عينة النص ({src_desc}) للأنمي «{series_name or 'غير محدد'}» أهم أسماء الشخصيات والمصطلحات الخاصة، وأرجع JSON فقط بهذا الهيكل:
 {{
-  "names": {{"SourceName": "الاسم بالعربية"}},
+  "names": {{"SourceName": {{"ar": "الاسم بالعربية", "gender": "m أو f أو u"}}}},
   "transliterate": {{"SpecialTerm": "المصطلح بنطقه مع ال مثل البانكاي"}},
   "translate": {{"WorldConcept": "الترجمة الفصيحة مثل مجتمع الأرواح"}}
 }}
@@ -950,8 +1012,13 @@ def load_or_extract_series_glossary(
             new_items = extracted.get(section) or {}
             if isinstance(new_items, dict):
                 for k, v in new_items.items():
-                    if k not in existing[section] and str(v).strip():
-                        existing[section][str(k).strip()] = str(v).strip()
+                    k_s = str(k).strip()
+                    if not k_s or k_s in existing[section]:
+                        continue
+                    if isinstance(v, dict) and str(v.get("ar", "")).strip():
+                        existing[section][k_s] = {"ar": str(v["ar"]).strip(), "gender": str(v.get("gender", "u")).strip() or "u"}
+                    elif str(v).strip():
+                        existing[section][k_s] = str(v).strip()
         save_series_glossary(series_name, existing)
     except Exception as exc:
         if log_cb:
@@ -1158,10 +1225,30 @@ def translate_entries(
             except OSError:
                 pass
 
+    def _needs_repair(src_e: SubEntry, val: str) -> bool:
+        s = (val or "").strip()
+        if not s:
+            return True
+        if not re.search(r"[\u0600-\u06FF]", s) and len(re.findall(r"[A-Za-z]{2,}", src_e.plain_text)) >= 2:
+            if len(re.findall(r"[A-Za-z]{2,}", s)) >= 2:
+                return True
+        return False
+
+    entry_pos_map = {e.index: idx for idx, e in enumerate(to_translate)}
+
     def _do_batch(b_idx: int) -> Dict[int, str]:
         chunk = remaining[b_idx * batch_size : (b_idx + 1) * batch_size]
+        ctx_before: List[Dict[str, str]] = []
+        first_pos = entry_pos_map.get(chunk[0].index, 0) if chunk else 0
+        if first_pos > 0:
+            for ce in to_translate[max(0, first_pos - 4) : first_pos]:
+                ctx_before.append({"id": str(ce.index), "actor": ce.actor, "text": ce.plain_text})
+
         payload = json.dumps(
-            [{"id": str(e.index), "style": e.target_style, "actor": e.actor, "text": e.plain_text} for e in chunk],
+            {
+                "context_before": ctx_before,
+                "items": [{"id": str(e.index), "style": e.target_style, "actor": e.actor, "text": e.plain_text} for e in chunk],
+            },
             ensure_ascii=False,
         )
         parsed = _call_llm_json(
@@ -1179,6 +1266,37 @@ def translate_entries(
                 out[int(k)] = str(v)
             except ValueError:
                 continue
+
+        missing_items = [e for e in chunk if e.index not in out or _needs_repair(e, out.get(e.index, ""))]
+        if missing_items and len(missing_items) < len(chunk):
+            if log_cb:
+                log_cb(f"🩹 إصلاح تلقائي لـ {len(missing_items)} سطر ناقص/غير مترجم في الدفعة {b_idx + 1}...")
+            repair_payload = json.dumps(
+                {
+                    "context_before": ctx_before[-2:],
+                    "items": [{"id": str(e.index), "style": e.target_style, "actor": e.actor, "text": e.plain_text} for e in missing_items],
+                },
+                ensure_ascii=False,
+            )
+            try:
+                rep = _call_llm_json(
+                    system_prompt=sys_prompt,
+                    user_payload=repair_payload,
+                    provider=provider,
+                    api_key=api_key,
+                    model_name=model_name,
+                    base_url=base_url,
+                    log_cb=log_cb,
+                )
+                for rk, rv in rep.items():
+                    try:
+                        ri = int(rk)
+                        if str(rv).strip():
+                            out[ri] = str(rv)
+                    except ValueError:
+                        continue
+            except Exception:
+                pass
         return out
 
     workers = min(3, total_batches)

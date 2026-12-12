@@ -41,7 +41,30 @@ const ALLOWED_KEYS = [
   "TELEGRAM_CHAT_ID",
   "DOOD_MIRROR",
   "UQLOAD_DOMAIN",
+  "WP_SITE_URL",
 ];
+
+const KV_GLOSSARY_INDEX = "vault:glossaries_index";
+const KV_GLOSSARY_PREFIX = "vault:glossary:";
+
+function normalizeSlug(slug) {
+  return String(slug || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^\w\-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+async function readGlossaryIndex(env) {
+  if (!env.VAULT_KV) return [];
+  try {
+    const raw = await env.VAULT_KV.get(KV_GLOSSARY_INDEX);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
 
 function safeEqual(a, b) {
   const s1 = String(a || "");
@@ -190,6 +213,49 @@ export default {
       return jsonResp({ ok: true, saved_count: Object.keys(next).length });
     }
 
-    return jsonResp({ ok: false, error: "Unknown action (expected 'get' or 'set')." }, 400);
+    if (action === "glossaries_list") {
+      const list = await readGlossaryIndex(env);
+      return jsonResp({ ok: true, glossaries: list });
+    }
+
+    if (action === "glossary_get") {
+      if (!env.VAULT_KV) {
+        return jsonResp({ ok: true, glossary: null });
+      }
+      const slug = normalizeSlug(body.slug || body.series || "");
+      if (!slug) {
+        return jsonResp({ ok: false, error: "Missing glossary slug." }, 400);
+      }
+      try {
+        const raw = await env.VAULT_KV.get(KV_GLOSSARY_PREFIX + slug);
+        const glossary = raw ? JSON.parse(raw) : null;
+        return jsonResp({ ok: true, slug, glossary });
+      } catch {
+        return jsonResp({ ok: true, slug, glossary: null });
+      }
+    }
+
+    if (action === "glossary_set") {
+      if (!env.VAULT_KV) {
+        return jsonResp({ ok: false, error: "VAULT_KV binding is not set." }, 400);
+      }
+      const glossary = body.glossary && typeof body.glossary === "object" ? body.glossary : null;
+      const series = String((glossary && glossary.series) || body.series || "").trim();
+      const slug = normalizeSlug(body.slug || series);
+      if (!slug || !glossary) {
+        return jsonResp({ ok: false, error: "Invalid glossary payload." }, 400);
+      }
+      const updatedAt = Date.now();
+      await env.VAULT_KV.put(KV_GLOSSARY_PREFIX + slug, JSON.stringify(glossary));
+      const idx = await readGlossaryIndex(env);
+      const nextIdx = [
+        { slug, series: series || slug, updated_at: updatedAt },
+        ...idx.filter((it) => it && it.slug !== slug),
+      ].slice(0, 300);
+      await env.VAULT_KV.put(KV_GLOSSARY_INDEX, JSON.stringify(nextIdx));
+      return jsonResp({ ok: true, slug, series: series || slug, total: nextIdx.length });
+    }
+
+    return jsonResp({ ok: false, error: "Unknown action." }, 400);
   },
 };
