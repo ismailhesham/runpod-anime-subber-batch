@@ -43,6 +43,7 @@ from media_ops import (
     dotted_core,
     magnet_display_name,
     quality_token,
+    split_anime_season_meta,
     torrent_episode_name,
     BRAND_TAG,
 )
@@ -162,6 +163,34 @@ def _resolve_series_name(selected_series: Any, typed_series: Any) -> str:
     if not sel or sel == SERIES_NEW_OPT:
         return typed
     return sel
+
+
+def _build_naming_series(base_anime: str, season_label: str = "") -> str:
+    b = (base_anime or "").strip()
+    s = (season_label or "").strip()
+    if not s:
+        return b
+    if not b:
+        return s
+    if b.casefold().endswith(s.casefold()):
+        return b
+    return f"{b} {s}".strip()
+
+
+def _preview_naming_md(base_anime: str, season_label: str, selected_picks: Any, mapping: Any) -> str:
+    b = (base_anime or "").strip() or "AnimeName"
+    s = (season_label or "").strip()
+    ep_lbl = "EP01"
+    picks_list = list(selected_picks or [])
+    if picks_list and isinstance(mapping, dict):
+        first_val = picks_list[0]
+        # Clean fallback number from choice value or sample ep
+        m = re.search(r"EP0*(\d+)", str(first_val), re.I)
+        if m:
+            ep_lbl = f"EP{int(m.group(1))}"
+    core = _build_naming_series(b, s)
+    stem = branded_stem(f"{dotted_core(core) or 'Anime'}.{ep_lbl}", "1080p")
+    return f"**4. معاينة التسمية النهائية (الأنمي ← الموسم ← الحلقة ← وسم الموقع في الآخر فقط):**\n`{stem}.mp4`"
 
 
 def _fetch_remote_series_names(force: bool = False) -> List[str]:
@@ -1030,7 +1059,17 @@ def _verify_wizard_video(path: Path, expected_size: int = 0) -> None:
         raise ValueError(f"ملف الفيديو غير قابل للقراءة: {path.name}")
 
 
-def step_download_wizard(batch_links, picks, file_map, series_name, series_pick, progress=gr.Progress(), start_ep_offset: int = 0):
+def step_download_wizard(
+    batch_links,
+    picks,
+    file_map,
+    series_name,
+    series_pick,
+    progress=gr.Progress(),
+    start_ep_offset: int = 0,
+    season_label: str = "",
+    detected_meta: Optional[Dict[str, Any]] = None,
+):
     """Download only. Never translate or burn, and never unlock a partial batch."""
     logs = []
     def log(message):
@@ -1042,9 +1081,10 @@ def step_download_wizard(batch_links, picks, file_map, series_name, series_pick,
             raise ValueError("حط رابط تورنت أو مسار فيديو الأول.")
         if not picks and any(not Path(link).exists() for link in links):
             raise ValueError("اعرض ملفات التورنت وعلّم على الحلقات المطلوبة الأول.")
-        series = series_name.strip() if series_pick == SERIES_NEW_OPT else str(series_pick or series_name).strip()
+        series = _resolve_series_name(series_pick, series_name)
         if not series:
             raise ValueError("اختار الأنمي أو اكتب اسمه الأول.")
+        meta_d = detected_meta if isinstance(detected_meta, dict) else {}
         manifest = []
         for li, link in enumerate(links):
             selected = [int(file_map[value][1]) for value in (picks or [])
@@ -1071,8 +1111,13 @@ def step_download_wizard(batch_links, picks, file_map, series_name, series_pick,
                 _verify_wizard_video(path, size)
                 resolved = str(path.resolve())
                 if not any(item["path"] == resolved for item in manifest):
-                    manifest.append({"id": source_id, "path": resolved, "name": path.name,
-                                     "size": path.stat().st_size, "series": series})
+                    manifest.append({
+                        "id": source_id, "path": resolved, "name": path.name,
+                        "size": path.stat().st_size, "series": series,
+                        "season_label": (season_label or "").strip(),
+                        "base_aliases": list(meta_d.get("base_aliases") or []),
+                        "season_aliases": list(meta_d.get("season_aliases") or []),
+                    })
         if not manifest:
             raise ValueError("مفيش حلقات مختارة أو ملفات فيديو جاهزة.")
         manifest.sort(key=lambda item: episode_sort_key(Path(item["path"])))
@@ -1198,6 +1243,7 @@ def step_batch_process(
     subtitle_choices=None,
     extra_qualities: Optional[Tuple[int, ...]] = None,
     sub_offset_sec: float = 0.0,
+    season_label: str = "",
 ):
     """Season batch mode: one or more torrent links (each may hold a whole season or more),
     download all episodes, translate + burn + compress each, and collect them into one
@@ -1301,8 +1347,9 @@ def step_batch_process(
         yield pack(render_progress_hud(0.0, "تنبيه · لا توجد روابط", "أدخل روابط التورنت أولاً", "—", "—", mode="error"), state_val={})
         return
 
-    series_safe = _safe_name(series_name.strip() or "Anime_Season")
-    series_dot = dotted_core(series_name.strip() or "Anime_Season") or "Anime"
+    naming_series = _build_naming_series(series_name, season_label)
+    series_safe = _safe_name(naming_series or "Anime_Season")
+    series_dot = dotted_core(naming_series or "Anime_Season") or "Anime"
     series_root = STORAGE_ROOT / series_safe
     ass_root = series_root / "_ass_files"
     try:
@@ -3431,29 +3478,63 @@ def _batch_total_text(n, batch_size=None):
     return f"المختار: {n} حلقات · {batches} دفعات (حتى {bsz} حلقة في الدفعة)"
 
 
-def _mirai_prefetch(items, choices):
-    """Look up a ready Arabic subtitle on miraianime.net for every episode in this batch.
-    Found: the episode is set to the manual path with that file (burned in our visual style, no AI).
-    Not found: nothing changes, so the episode keeps the automatic (DeepSeek) translation."""
+def _mirai_prefetch(items, choices, forced_slug: str = ""):
+    """Search MiraiAnime by BASE anime name only, pick the matching season (by number or arc name),
+    and extract each episode's Arabic subtitle."""
     updated = dict(choices or {})
     found, missing, notes = [], [], []
     cache = {}
     work = RAW_CACHE_ROOT / "_mirai"
     for item in items or []:
         entry = dict(updated.get(item["path"], {}))
-        if entry.get("subtitle"):
+        if entry.get("subtitle") and not forced_slug:
             continue  # he already picked a file for this episode
         ep = extract_episode_number(item["name"])
+        if ep is None:
+            m_lbl = re.search(r"EP\s*0*(\d+)", str(item.get("ep_label") or ""), re.I)
+            if m_lbl:
+                ep = int(m_lbl.group(1))
         if ep is None:
             missing.append(item["name"])
             continue
         ep = int(ep)
-        res = mirai_subs.fetch_subtitle(item.get("series", ""), ep, work, lambda m: notes.append(m), cache, item.get("name", ""))
+        res = mirai_subs.fetch_subtitle(
+            item.get("series", ""),
+            ep,
+            work,
+            lambda m: notes.append(m),
+            cache,
+            item.get("name", ""),
+            season_hint=item.get("season_label", ""),
+            season_aliases=item.get("season_aliases"),
+            base_aliases=item.get("base_aliases"),
+            forced_slug=forced_slug,
+        )
+        parsed_mirai = []
         try:
-            ok = bool(res) and bool(parse_source_subtitles(res["path"]))
+            parsed_mirai = parse_source_subtitles(res["path"]) if res else []
+            ok = bool(parsed_mirai)
+            if ok and item.get("path") and Path(item["path"]).is_file():
+                try:
+                    _, _, _, vid_dur = probe_video_info(item["path"])
+                    max_sub_s = max((float(e.end_ms) / 1000.0 for e in parsed_mirai), default=0.0)
+                    ar_dlg = sum(1 for e in parsed_mirai if re.search(r"[\u0600-\u06FF]", getattr(e, "plain_text", "")))
+                    if vid_dur > 60.0 and max_sub_s > (vid_dur + 60.0):
+                        ok = False
+                        notes.append(f"⚠️ تم رفض ترجمة ميرياي لـ EP{ep}: التوقيت ({max_sub_s:.0f}ث) أطول من مدة الفيديو ({vid_dur:.0f}ث).")
+                    elif ar_dlg < 15:
+                        ok = False
+                        notes.append(f"⚠️ تم رفض ترجمة ميرياي لـ EP{ep}: عدد الأسطر العربية قليل جداً ({ar_dlg}).")
+                except Exception:
+                    pass
         except Exception:
             ok = False
         if not ok:
+            if forced_slug and entry.get("source_kind") == "mirai":
+                entry.pop("subtitle", None)
+                entry.pop("source_kind", None)
+                entry["mode"] = "أوتوماتيك"
+                updated[item["path"]] = entry
             missing.append(f"EP{ep}")
             continue
         src = Path(res["path"])
@@ -3461,15 +3542,19 @@ def _mirai_prefetch(items, choices):
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = dest_dir / ("subtitle" + src.suffix.lower())
         shutil.copy2(src, dest)
+        ar_cnt = sum(1 for e in parsed_mirai if re.search(r"[\u0600-\u06FF]", getattr(e, "plain_text", "")))
         entry.update({"mode": "ترجمة يدوية", "subtitle": str(dest), "source_kind": "mirai",
-                      "translator": res.get("translator", ""), "mirai_file": str(src)})
+                      "translator": res.get("translator", ""), "mirai_file": str(src),
+                      "mirai_title": res.get("title", ""), "mirai_matched": res.get("matched_file", "")})
         updated[item["path"]] = entry
-        found.append(f"EP{ep}")
+        found.append(f"EP{ep} ← {res.get('title', '')} | `{res.get('matched_file', src.name)}` ({ar_cnt} سطر عربي ✓)")
     lines = []
     if found:
-        lines.append("✓ ترجمة جاهزة من miraianime لـ " + "، ".join(found) + ". هتتحرق بستايلنا من غير DeepSeek.")
+        lines.append("✓ ترجمة جاهزة من miraianime:\n- " + "\n- ".join(found) + "\n\nهتتحرق بستايلنا من غير DeepSeek (ولو لقيت الموسم مش مطابق غيّره من القائمة تحت أو اضغط تجاهل miraianime).")
     if missing:
         lines.append("⚠️ مفيش ترجمة جاهزة لـ " + "، ".join(missing) + ". هتترجم بـ DeepSeek إلا لو غيّرت الاختيار.")
+    if notes:
+        lines.extend(notes[-3:])
     if not found and not missing:
         lines.append("مفيش حاجة اتبحث عنها.")
     return updated, "\n\n".join(lines)
@@ -3500,10 +3585,17 @@ def _build_clear_flow(cfg, demo=None):
     batch_pos = gr.State(0)
     batch_go = gr.State("")
     with gr.Column(elem_classes=["ippo-step-card","arena-card","ippo-s1"]) as source_group:
-        gr.HTML(_ippo_title(1,"WEIGH-IN","اختار الحلقات وحمّلها"))
-        series_picker = gr.Dropdown(choices=[(SERIES_NEW_OPT, SERIES_NEW_OPT)] + list_saved_series(), value=SERIES_NEW_OPT, label="اختار أنمي موجود أو أنمي جديد", interactive=True)
+        gr.HTML(_ippo_title(1,"WEIGH-IN","ارفع التورنت الأول ← الأداة تطلع الأنمي والموسم والحلقة تلقائياً"))
+        source = gr.Textbox(label="1️⃣ روابط التورنت / الماجنت (رابط في كل سطر)", lines=2, placeholder="الصق رابط ماجنت أو مسار مجلد...")
+        link_1080 = gr.State("")
+        link_720 = gr.State("")
+        local_file = gr.File(label="أو ارفع ملف .torrent من جهازك (تستخرج الأنمي والموسم فوراً)", type="filepath", file_types=[".torrent"], elem_classes=["ippo-drop","ippo-drop-tor"])
+        list_button = gr.Button("🔍 اعرض ملفات التورنت واستخرج الأنمي والموسم", variant="secondary")
+        detected_meta = gr.State({})
+        series_picker = gr.Dropdown(choices=[(SERIES_NEW_OPT, SERIES_NEW_OPT)] + list_saved_series(), value=SERIES_NEW_OPT, label="2️⃣ اسم الأنمي الأصلي (للبحث في ميرياي والقاموس فقط — موجود أو جديد)", interactive=True)
         refresh_series = gr.Button("حدّث قائمة الأنمي (من الكاش و Cloudflare وموقعك)", size="sm")
-        series = gr.Textbox(label="اسم الأنمي الجديد", placeholder="مثال: Bleach", interactive=True, visible=True)
+        series = gr.Textbox(label="اسم الأنمي الأصلي (مستخرج تلقائياً من التورنت)", placeholder="مثال: Dr. Stone أو Tougen Anki", interactive=True, visible=True)
+        season_input = gr.Textbox(label="3️⃣ الموسم أو الاسم الخاص للجزء (يختار الموسم في ميرياي ويدخل في تسمية الملف فقط — اتركه فارغاً للموسم الأول)", placeholder="مثال: S02 أو New World أو Nikko Kegon no Taki-hen", interactive=True)
         series_picker.change(lambda value: gr.update(visible=(not value or value == SERIES_NEW_OPT)), [series_picker], [series], queue=False)
         def _refresh_series_picker(cur_val):
             opts = [(SERIES_NEW_OPT, SERIES_NEW_OPT)] + list_saved_series(force_remote=True)
@@ -3511,13 +3603,9 @@ def _build_clear_flow(cfg, demo=None):
             keep_v = cur_val if cur_val in valid_vals else SERIES_NEW_OPT
             return gr.update(choices=opts, value=keep_v), gr.update(visible=(keep_v == SERIES_NEW_OPT))
         refresh_series.click(_refresh_series_picker, inputs=[series_picker], outputs=[series_picker, series], queue=False)
-        source = gr.Textbox(label="روابط التورنت، رابط في كل سطر", lines=2)
-        link_1080 = gr.State("")
-        link_720 = gr.State("")
-        local_file = gr.File(label="أو ارفع ملف تورنت من جهازك", type="filepath", file_types=[".torrent"], elem_classes=["ippo-drop","ippo-drop-tor"])
-        list_button = gr.Button("اعرض ملفات التورنت")
-        picks = gr.CheckboxGroup(label="علّم على الحلقات المطلوبة", choices=[], interactive=True, elem_classes=["episode-picker"])
+        picks = gr.CheckboxGroup(label="4️⃣ الحلقات المستخرجة (علّم على المطلوب)", choices=[], interactive=True, elem_classes=["episode-picker"])
         picked_count = gr.Markdown("المختار: ٠ حلقات")
+        naming_preview = gr.Markdown(_preview_naming_md("", "", [], {}))
         batch_size_ctrl = gr.Slider(1, 24, value=_clamp_batch_size(cfg.get("batch_size", BATCH_SIZE)), step=1, label="عدد الحلقات في الدفعة (الرفع يبدأ فور انتهاء الدفعة — الافتراضي 10، وحتى 24)")
         listed_source = gr.State("")
         _saved_hosts = cfg.get("hosts") or {}
@@ -3548,7 +3636,9 @@ def _build_clear_flow(cfg, demo=None):
         gr.HTML(_ippo_title(2,"STYLE","الترجمة والإخراج"))
         gr.Markdown("الحرق أساسي بجودة عالية. الضغط مرحلة منفصلة واختيارية بعده.")
         mirai_note = gr.Markdown("")
-        ignore_mirai_btn = gr.Button("🔄 تجاهل miraianime والترجمة من الفيديو بـ DeepSeek (لضمان مطابقة التوقيت)", size="sm")
+        with gr.Row():
+            mirai_season_dd = gr.Dropdown(choices=[], value=None, label="🎯 لو ميرياي اختار موسم تاني، اختار الموسم الصح من هنا فوراً", interactive=True, visible=False)
+            ignore_mirai_btn = gr.Button("🔄 تجاهل miraianime والترجمة من الفيديو بـ DeepSeek (لضمان مطابقة التوقيت)", size="sm")
         @gr.render(inputs=[manifest, choices])
         def render_rows(items, selections):
             for item in items or []:
@@ -3759,7 +3849,7 @@ def _build_clear_flow(cfg, demo=None):
     hidden_raw = gr.State(None)
     hidden_archive = gr.State(None)
     hidden_archive_text = gr.State(None)
-    def download_source(src, link1080, link720, selected, mapping, anime, file_value, selected_series, pos=0, bsz=BATCH_SIZE):
+    def download_source(src, link1080, link720, selected, mapping, anime, file_value, selected_series, pos=0, bsz=BATCH_SIZE, season_val="", d_meta=None):
         anime = _resolve_series_name(selected_series, anime)
         bsz_n = _clamp_batch_size(bsz)
         try:
@@ -3772,50 +3862,138 @@ def _build_clear_flow(cfg, demo=None):
         if ordered and not part:
             yield [], {}, gr.update(interactive=False), "✅ مفيش دفعات تانية. كل الحلقات المختارة خلصت.", gr.update(interactive=True)
             return
-        for values in step_download_wizard(resolved,part if ordered else selected,mapping,anime,SERIES_NEW_OPT, start_ep_offset=int(pos or 0)):
+        for values in step_download_wizard(
+            resolved, part if ordered else selected, mapping, anime, SERIES_NEW_OPT,
+            start_ep_offset=int(pos or 0), season_label=season_val, detected_meta=d_meta,
+        ):
             values = list(values)
             if ordered and values[0] and isinstance(values[3], str) and values[3].startswith("✓"):
                 values[3] = f"✓ الدفعة {int(pos or 0)//bsz_n + 1} من {total_batches}: " + values[3][1:].strip()
             yield tuple(values)
-    download.click(download_source,[source,link_1080,link_720,picks,file_map,series,local_file,series_picker,batch_pos,batch_size_ctrl],[manifest,choices,next_button,status,download])
-    def refresh_listing(src, uploaded, selected, previous_source, bsz):
+    download.click(download_source,[source,link_1080,link_720,picks,file_map,series,local_file,series_picker,batch_pos,batch_size_ctrl,season_input,detected_meta],[manifest,choices,next_button,status,download])
+
+    def _auto_pick_saved_series(base_anime: str) -> Tuple[Any, Any]:
+        opts = [(SERIES_NEW_OPT, SERIES_NEW_OPT)] + list_saved_series(force_remote=False)
+        b_low = (base_anime or "").strip().casefold()
+        for _, val in opts[1:]:
+            if val.strip().casefold() == b_low:
+                return gr.update(choices=opts, value=val), gr.update(value=base_anime, visible=False)
+        return gr.update(choices=opts, value=SERIES_NEW_OPT), gr.update(value=base_anime, visible=True)
+
+    def _update_preview(sel_sp, typed_s, seas_s, sel_picks, mp):
+        b = _resolve_series_name(sel_sp, typed_s)
+        return _preview_naming_md(b, seas_s, sel_picks, mp)
+
+    def refresh_listing(src, uploaded, selected, previous_source, bsz, cur_sel_series, cur_typed_series, cur_season):
         try:
-            src = _wizard_source_text(src, uploaded)
+            src_res = _wizard_source_text(src, uploaded)
         except ValueError as exc:
-            return gr.update(choices=[], value=[]), {}, "❌ " + str(exc), "", "المختار: ٠ حلقات"
-        update, mapping, note = step_list_batch_files(src)
+            return gr.update(choices=[], value=[]), {}, "❌ " + str(exc), "", "المختار: ٠ حلقات", gr.skip(), gr.skip(), gr.skip(), {}, gr.skip()
+        update, mapping, note = step_list_batch_files(src_res)
         valid = {value for _, value in update.get("choices", [])}
-        kept = [value for value in (selected or []) if value in valid] if src == previous_source else []
+        kept = [value for value in (selected or []) if value in valid] if src_res == previous_source else []
         update["value"] = kept
         update["interactive"] = True
-        return update, mapping, note, src, _batch_total_text(len(kept), bsz)
-    list_button.click(refresh_listing,[source,local_file,picks,listed_source,batch_size_ctrl],[picks,file_map,status,listed_source,picked_count])
+
+        # Extract base anime & season name automatically from torrent filenames (or magnet dn=)
+        raw_names = [re.sub(r"\s*\(\d+\s*MB\).*$", "", str(lbl)).strip() for lbl, _ in (update.get("choices") or [])]
+        if not raw_names and src_res.lower().startswith("magnet:"):
+            dn = magnet_display_name(src_res)
+            if dn:
+                raw_names = [dn]
+        if not raw_names and uploaded:
+            raw_names = [Path(str(uploaded)).stem]
+
+        meta = split_anime_season_meta(raw_names, use_anilist=True) if raw_names else {}
+        base_a = (meta.get("base_anime") or "").strip()
+        seas_a = (meta.get("season_label") or "").strip()
+
+        if base_a:
+            sp_upd, s_upd = _auto_pick_saved_series(base_a)
+            seas_upd = seas_a
+        else:
+            sp_upd, s_upd = gr.skip(), gr.skip()
+            seas_upd = gr.skip()
+
+        eff_b = base_a or _resolve_series_name(cur_sel_series, cur_typed_series)
+        eff_s = seas_a if base_a else cur_season
+        prev_md = _preview_naming_md(eff_b, eff_s, kept, mapping)
+        if base_a:
+            note = (note + f"\n🎯 **المستخرج تلقائياً:** الأنمي الأصلي = `{base_a}`" + (f" | الموسم = `{seas_a}`" if seas_a else " | الموسم = الأول (بدون لاحقة)")).strip()
+        return update, mapping, note, src_res, _batch_total_text(len(kept), bsz), sp_upd, s_upd, seas_upd, meta, prev_md
+
+    list_button.click(
+        refresh_listing,
+        [source, local_file, picks, listed_source, batch_size_ctrl, series_picker, series, season_input],
+        [picks, file_map, status, listed_source, picked_count, series_picker, series, season_input, detected_meta, naming_preview],
+    )
+    def _on_local_torrent_change(src, uploaded, selected, previous_source, bsz, cur_sel_series, cur_typed_series, cur_season):
+        if uploaded:
+            return refresh_listing(src, uploaded, selected, previous_source, bsz, cur_sel_series, cur_typed_series, cur_season)
+        return gr.update(choices=[], value=[]), {}, "", "", "المختار: ٠ حلقات", gr.skip(), gr.skip(), gr.skip(), {}, gr.skip()
+    local_file.change(
+        _on_local_torrent_change,
+        [source, local_file, picks, listed_source, batch_size_ctrl, series_picker, series, season_input],
+        [picks, file_map, status, listed_source, picked_count, series_picker, series, season_input, detected_meta, naming_preview],
+    )
     picks.change(lambda selected, bsz: _batch_total_text(len(selected or []), bsz),[picks, batch_size_ctrl],[picked_count],queue=False)
+    picks.change(_update_preview, [series_picker, series, season_input, picks, file_map], [naming_preview], queue=False)
+    series.change(_update_preview, [series_picker, series, season_input, picks, file_map], [naming_preview], queue=False)
+    series_picker.change(_update_preview, [series_picker, series, season_input, picks, file_map], [naming_preview], queue=False)
+    season_input.change(_update_preview, [series_picker, series, season_input, picks, file_map], [naming_preview], queue=False)
     batch_size_ctrl.change(save_batch_size_pref, [batch_size_ctrl], [], queue=False)
     batch_size_ctrl.change(lambda selected, bsz: _batch_total_text(len(selected or []), bsz), [picks, batch_size_ctrl], [picked_count], queue=False)
     picks.change(lambda: 0,outputs=[batch_pos],queue=False)
     source.change(lambda: 0,outputs=[batch_pos],queue=False)
-    def clear_listing():
-        return gr.update(choices=[],value=[]), {}, "", "المختار: ٠ حلقات"
-    source.change(clear_listing,outputs=[picks,file_map,listed_source,picked_count],queue=False)
-    local_file.change(clear_listing,outputs=[picks,file_map,listed_source,picked_count],queue=False)
+    def _on_source_change(src_text, sel_sp, typed_s, seas_s, sel_picks, mp):
+        s = (src_text or "").strip()
+        if s.lower().startswith("magnet:"):
+            dn = magnet_display_name(s)
+            if dn:
+                m0 = split_anime_season_meta([dn], use_anilist=False)
+                b0 = (m0.get("base_anime") or "").strip()
+                ss0 = (m0.get("season_label") or "").strip()
+                if b0:
+                    sp_u, s_u = _auto_pick_saved_series(b0)
+                    return gr.update(choices=[], value=[]), {}, "", "المختار: ٠ حلقات", sp_u, s_u, ss0, _preview_naming_md(b0, ss0, [], {})
+        return gr.update(choices=[], value=[]), {}, "", "المختار: ٠ حلقات", gr.skip(), gr.skip(), gr.skip(), _preview_naming_md(_resolve_series_name(sel_sp, typed_s), seas_s, sel_picks, mp)
+    source.change(_on_source_change, [source, series_picker, series, season_input, picks, file_map], [picks, file_map, listed_source, picked_count, series_picker, series, season_input, naming_preview], queue=False)
     def next_step(items):
         return _wizard_next(items)
     def next_step_batch(items):
-        return (*_wizard_next(items), gr.update(interactive=False), "جاري البحث عن الترجمات في miraianime...")
+        return (*_wizard_next(items), gr.update(interactive=False), "جاري البحث عن الأنمي الأصلي على miraianime واختيار الموسم...")
     def mirai_step(items, selections):
         updated, note = _mirai_prefetch(items, selections)
-        return updated, note, gr.update(interactive=True)
-    next_button.click(next_step_batch,[manifest],[source_group,subtitle_group,start,mirai_note]).then(mirai_step,[manifest,choices],[choices,mirai_note,start])
+        dd_upd = gr.update(choices=[], value=None, visible=False)
+        if items:
+            first = items[0]
+            try:
+                cands = mirai_subs.list_season_candidates(first.get("series", ""), first.get("base_aliases"))
+                if cands:
+                    dd_choices = [(c["title"], c["slug"]) for c in cands]
+                    chosen_title = next(((selections or updated).get(first["path"], {}).get("mirai_title") or ""), "")
+                    sel_slug = next((c["slug"] for c in cands if c["title"] == chosen_title), None)
+                    dd_upd = gr.update(choices=dd_choices, value=sel_slug, visible=True)
+            except Exception:
+                pass
+        return updated, note, gr.update(interactive=True), dd_upd
+    next_button.click(next_step_batch,[manifest],[source_group,subtitle_group,start,mirai_note]).then(mirai_step,[manifest,choices],[choices,mirai_note,start,mirai_season_dd])
+    def _mirai_override_season(slug_val, items, selections):
+        if not slug_val or not items:
+            return selections, gr.skip()
+        updated, note = _mirai_prefetch(items, selections, forced_slug=str(slug_val))
+        return updated, note
+    mirai_season_dd.change(_mirai_override_season, [mirai_season_dd, manifest, choices], [choices, mirai_note])
     back.click(lambda:(gr.update(visible=True),gr.update(visible=False)),outputs=[source_group,subtitle_group])
     def invalidate():
         return [],{},gr.update(interactive=False)
     source.change(invalidate,outputs=[manifest,choices,next_button])
     series_picker.change(invalidate,outputs=[manifest,choices,next_button],queue=False)
     series.change(invalidate,outputs=[manifest,choices,next_button],queue=False)
+    season_input.change(invalidate,outputs=[manifest,choices,next_button],queue=False)
     picks.change(invalidate,outputs=[manifest,choices,next_button])
     local_file.change(invalidate,outputs=[manifest,choices,next_button])
-    def run(items, selection, anime, provider_v, key_v, model_v, base_v, codec_v, cq_v, count_v, logo_v, selected_series, q720_v, q480_v, preset_v, offset_v):
+    def run(items, selection, anime, provider_v, key_v, model_v, base_v, codec_v, cq_v, count_v, logo_v, selected_series, q720_v, q480_v, preset_v, offset_v, season_val=""):
         anime = _resolve_series_name(selected_series, anime)
         if not items:
             raise gr.Error("حمّل الملفات الأول.")
@@ -3826,7 +4004,7 @@ def _build_clear_flow(cfg, demo=None):
                 "Auto (سحب ترجمة MKV إن وجدت، وإلا Whisper)","large-v3",provider_v,key_v,model_v,base_v,
                 codec_v,cq_v,(preset_v or cfg.get("preset","p5")),cfg.get("x265_preset","slow"),"copy",
                 cfg.get("credit_translator",""),cfg.get("credit_typesetter",""),cfg.get("credit_encoder",""),False,
-                logo_v,cfg.get("logo_opacity",0.47),cfg.get("logo_scale",0.115),[],{},False,count_v,"grid","",items,selection,ext_quals,float(offset_v or 0.0)]
+                logo_v,cfg.get("logo_opacity",0.47),cfg.get("logo_scale",0.115),[],{},False,count_v,"grid","",items,selection,ext_quals,float(offset_v or 0.0),season_val]
         completed = False
         last_job = {}
         for result in step_batch_process(*args):
@@ -3958,7 +4136,7 @@ def _build_clear_flow(cfg, demo=None):
     extra_480p.change(save_extra_qualities_pref, [extra_720p, extra_480p], [], queue=False)
     concurrency.change(save_speed_prefs, [concurrency, nvenc_preset], [], queue=False)
     nvenc_preset.change(save_speed_prefs, [concurrency, nvenc_preset], [], queue=False)
-    start_event = start.click(run,[manifest,choices,series,provider,key,model,base,codec,cq,concurrency,logo_position,series_picker,extra_720p,extra_480p,nvenc_preset,sub_offset_sec],
+    start_event = start.click(run,[manifest,choices,series,provider,key,model,base,codec,cq,concurrency,logo_position,series_picker,extra_720p,extra_480p,nvenc_preset,sub_offset_sec,season_input],
                 [progress,logs,preview,videos,ass,job,en_files,subtitle_group,processing_group,result_group])
     upload_event = start_event.then(auto_upload, upload_args, [progress, logs, watch_links_box, dl_links_box, links, animerza_bulk_box, processing_group, upload_status])
     if tgchan:
@@ -3997,9 +4175,9 @@ def _build_clear_flow(cfg, demo=None):
     batch_outputs = [manifest, choices, job, upload_status, progress, logs, preview, videos, ass, en_files, watch_links_box, dl_links_box, links, animerza_bulk_box, again,
                      source_group, subtitle_group, processing_group, result_group, wipe_confirm, status, next_button, download,
                      batch_pos, batch_go, mirai_note, start]
-    def finish_season_zips(job_state, anime, selected_series, use_uf, use_gf, use_px, uf_k, gf_tok, px_k, wipe_eps):
+    def finish_season_zips(job_state, anime, selected_series, use_uf, use_gf, use_px, uf_k, gf_tok, px_k, wipe_eps, season_val=""):
         anime_eff = _resolve_series_name(selected_series, anime)
-        s_dot = dotted_core(anime_eff)
+        s_dot = dotted_core(_build_naming_series(anime_eff, season_val))
         cur_folder = (job_state or {}).get("folder") or ""
         if not s_dot and cur_folder:
             s_dot = Path(cur_folder).name.split(".EP")[0]
@@ -4077,6 +4255,11 @@ def _build_clear_flow(cfg, demo=None):
             return
 
         zip_paths = list((zips_map or {}).values())
+        if not zip_paths:
+            msg_skip = "ℹ️ حلقة واحدة فقط — تم إلغاء الأرشفة في ZIP (متاحة بدون ضغط)."
+            _zlog(msg_skip)
+            yield render_progress_hud(100.0, "SEASON ZIP · SKIPPED", msg_skip, s_dot, "بدون ZIP", mode="done"), "\n".join(logs_z[-120:]), [], msg_skip, gr.skip()
+            return
         link_lines: List[str] = []
 
         _cfg = load_settings()
@@ -4130,7 +4313,7 @@ def _build_clear_flow(cfg, demo=None):
 
     season_finish_btn.click(
         finish_season_zips,
-        [job, series, series_picker, sz_upfiles, sz_gofile, sz_pixeldrain, upfiles_key, gf_token, px_key, sz_wipe_after],
+        [job, series, series_picker, sz_upfiles, sz_gofile, sz_pixeldrain, upfiles_key, gf_token, px_key, sz_wipe_after, season_input],
         [progress, logs, season_zip_files, season_zip_links, processing_group],
     )
 
@@ -4195,6 +4378,7 @@ def _build_clear_flow(cfg, demo=None):
         provider_v, key_v, model_v, base_v, codec_v, cq_v, conc_v, logo_v, q720_v, q480_v, preset_v, offset_v,
         d_key, d_mir, m_key, u_key, u_dom, s_key, f_key, p_key, g_tok, uf_key, u_conc_v,
         tg_bt, tg_cid, zip_uf_on, zip_gf_on, zip_px_on,
+        season_val="", d_meta=None,
     ):
         anime_eff = _resolve_series_name(selected_series, anime)
         try:
@@ -4206,9 +4390,6 @@ def _build_clear_flow(cfg, demo=None):
         if not resolved.strip():
             yield (gr.skip(),) * 17 + ("❌ حط رابط تورنت أو ارفع ملف .torrent الأول.", gr.skip())
             return
-        if not (anime_eff or "").strip():
-            yield (gr.skip(),) * 17 + ("❌ اختار الأنمي أو اكتب اسمه الأول.", gr.skip())
-            return
 
         bsz_n = _clamp_batch_size(bsz)
         _, ordered = _batch_slice(selected, mapping, 0, bsz_n)
@@ -4217,7 +4398,7 @@ def _build_clear_flow(cfg, demo=None):
             has_remote = any(not Path(ln).exists() for ln in src_lines)
             if has_remote:
                 yield (
-                    render_progress_hud(0.5, "AUTO-PILOT · LISTING", "جاري قراءة ملفات التورنت تلقائياً...", anime_eff, "انتظر ثواني...", mode="cyan"),
+                    render_progress_hud(0.5, "AUTO-PILOT · LISTING", "جاري قراءة ملفات التورنت تلقائياً...", anime_eff or "...", "انتظر ثواني...", mode="cyan"),
                     "🔍 جاري قراءة قائمة الحلقات من التورنت تلقائياً...",
                     gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
                     gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
@@ -4229,7 +4410,7 @@ def _build_clear_flow(cfg, demo=None):
                 if not auto_picks:
                     err_l = f"❌ تعذر استخراج حلقات من التورنت:\n{list_note}"
                     yield (
-                        render_progress_hud(0.0, "AUTO-PILOT · ERROR", "فشل قراءة التورنت", anime_eff, "—", mode="error"),
+                        render_progress_hud(0.0, "AUTO-PILOT · ERROR", "فشل قراءة التورنت", anime_eff or "—", "—", mode="error"),
                         err_l,
                         gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
                         gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
@@ -4237,9 +4418,28 @@ def _build_clear_flow(cfg, demo=None):
                         err_l, gr.update(interactive=True),
                     )
                     return
+                if not (anime_eff or "").strip() or not isinstance(d_meta, dict) or not d_meta:
+                    _raw_ap = [re.sub(r"\s*\(\d+\s*MB\).*$", "", str(lbl)).strip() for lbl, _ in (upd_list.get("choices") or [])]
+                    _m_ap = split_anime_season_meta(_raw_ap, use_anilist=True)
+                    if not (anime_eff or "").strip():
+                        anime_eff = (_m_ap.get("base_anime") or "").strip()
+                    if not (season_val or "").strip():
+                        season_val = (_m_ap.get("season_label") or "").strip()
+                    d_meta = _m_ap
                 selected = auto_picks
                 mapping = auto_map
                 _, ordered = _batch_slice(selected, mapping, 0, bsz_n)
+            elif not (anime_eff or "").strip() or not isinstance(d_meta, dict) or not d_meta:
+                _m_loc = split_anime_season_meta([Path(src_lines[0]).name], use_anilist=True)
+                if not (anime_eff or "").strip():
+                    anime_eff = (_m_loc.get("base_anime") or "").strip()
+                if not (season_val or "").strip():
+                    season_val = (_m_loc.get("season_label") or "").strip()
+                d_meta = _m_loc
+
+        if not (anime_eff or "").strip():
+            yield (gr.skip(),) * 17 + ("❌ تعذر استخراج اسم الأنمي تلقائياً — اكتبه أو اختاره الأول.", gr.skip())
+            return
         if not ordered:
             # لو ملف محلي واحد من غير checkboxes
             total_batches = 1
@@ -4261,7 +4461,7 @@ def _build_clear_flow(cfg, demo=None):
         cur_s = load_settings()
         key_v = (key_v or "").strip() or cur_s.get("api_key", "")
         ext_quals = tuple(q for q, on in ((720, bool(q720_v)), (480, bool(q480_v))) if on)
-        s_dot = dotted_core(anime_eff) or "Anime"
+        s_dot = dotted_core(_build_naming_series(anime_eff, season_val)) or "Anime"
 
         all_watch: List[str] = []
         all_dl: List[str] = []
@@ -4292,7 +4492,7 @@ def _build_clear_flow(cfg, demo=None):
             _ap_log(f"━━━ 🤖 الدفعة {b_idx}/{total_batches}: جاري التحميل... ━━━")
             b_manifest: List[Dict[str, Any]] = []
             dl_err = ""
-            for vals in step_download_wizard(resolved, part_slice if part_slice is not None else selected, mapping, anime_eff, SERIES_NEW_OPT, start_ep_offset=offset_p):
+            for vals in step_download_wizard(resolved, part_slice if part_slice is not None else selected, mapping, anime_eff, SERIES_NEW_OPT, start_ep_offset=offset_p, season_label=season_val, detected_meta=d_meta):
                 if vals[0]:
                     b_manifest = vals[0]
                 msg_d = str(vals[3] or "")
@@ -4336,7 +4536,7 @@ def _build_clear_flow(cfg, demo=None):
                 codec_v, cq_v, (preset_v or cfg.get("preset", "p5")), cfg.get("x265_preset", "slow"), "copy",
                 cfg.get("credit_translator", ""), cfg.get("credit_typesetter", ""), cfg.get("credit_encoder", ""), False,
                 logo_v, cfg.get("logo_opacity", 0.47), cfg.get("logo_scale", 0.115), [], {}, False, conc_v, "grid", "",
-                b_manifest, b_choices, ext_quals, float(offset_v or 0.0),
+                b_manifest, b_choices, ext_quals, float(offset_v or 0.0), season_val,
             ]
             b_job: Dict[str, Any] = {}
             for res_b in step_batch_process(*burn_args):
@@ -4409,8 +4609,9 @@ def _build_clear_flow(cfg, demo=None):
                 if b_b:
                     all_bulk.append(b_b)
 
-            # مسح الخام تلقائياً بعد كل دفعة لتوفير المساحة (ونحتفظ بالمخرجات لو المستخدم عايز ZIP في الآخر)
-            _wipe_episode_files(b_manifest, b_job, keep_outputs=bool(ap_zip_on))
+            # مسح الخام تلقائياً بعد كل دفعة لتوفير المساحة (ونحتفظ بالمخرجات لو في أكثر من حلقة والمستخدم عايز ZIP)
+            _is_single_run = (total_batches == 1 and len(ordered) <= 1 and len(b_manifest) <= 1)
+            _wipe_episode_files(b_manifest, b_job, keep_outputs=(bool(ap_zip_on) and not _is_single_run))
             _ap_log(f"✅ الدفعة {b_idx}/{total_batches} خلصت واتنضف الخام.")
 
         merged_w = _merge_quality_sections(all_watch, "📺 روابط المشاهدة")
@@ -4426,9 +4627,13 @@ def _build_clear_flow(cfg, demo=None):
 
         zip_paths: List[str] = []
         zip_links_txt = ""
-        if ap_zip_on and season_dirs:
+        is_single_ep = (total_batches == 1 and len(ordered) <= 1)
+        if ap_zip_on and season_dirs and is_single_ep:
+            zip_links_txt = "ℹ️ حلقة واحدة فقط — تم إلغاء الأرشفة في ZIP (الحلقة مرفوعة مباشرة)."
+            _ap_log(zip_links_txt)
+        elif ap_zip_on and season_dirs:
             for hud_z, log_z, zp_z, zl_z, _ in finish_season_zips(
-                last_job, anime_eff, SERIES_NEW_OPT, zip_uf_on, zip_gf_on, zip_px_on, uf_key, g_tok, p_key, False
+                last_job, anime_eff, SERIES_NEW_OPT, zip_uf_on, zip_gf_on, zip_px_on, uf_key, g_tok, p_key, False, season_val
             ):
                 if isinstance(zp_z, list):
                     zip_paths = zp_z
@@ -4470,6 +4675,7 @@ def _build_clear_flow(cfg, demo=None):
         provider, key, model, base, codec, cq, concurrency, logo_position, extra_720p, extra_480p, nvenc_preset, sub_offset_sec,
         dood_key, dood_mirror, mp4_key, uq_key, uq_domain, sw_key, fm_key, px_key, gf_token, upfiles_key, upload_conc,
         tg_bot_token, tg_bot_chat_id, sz_upfiles, sz_gofile, sz_pixeldrain,
+        season_input, detected_meta,
     ]
     autopilot_outputs = [
         progress, logs, preview, videos, ass, job, en_files,
@@ -4498,12 +4704,12 @@ def _build_clear_flow(cfg, demo=None):
         skip = [gr.skip()] * len(batch_outputs)
         skip[batch_outputs.index(wipe_confirm)] = gr.update(visible=True)
         return tuple(skip)
-    def chain_download(flag, src, l1, l2, selected, mapping, anime, file_value, selected_series, pos, bsz):
+    def chain_download(flag, src, l1, l2, selected, mapping, anime, file_value, selected_series, pos, bsz, seas_v, d_meta):
         if flag != "go":
             yield (gr.skip(),) * 5
             return
-        yield from download_source(src, l1, l2, selected, mapping, anime, file_value, selected_series, pos, bsz)
-    chain_inputs = [batch_go, source, link_1080, link_720, picks, file_map, series, local_file, series_picker, batch_pos, batch_size_ctrl]
+        yield from download_source(src, l1, l2, selected, mapping, anime, file_value, selected_series, pos, bsz, seas_v, d_meta)
+    chain_inputs = [batch_go, source, link_1080, link_720, picks, file_map, series, local_file, series_picker, batch_pos, batch_size_ctrl, season_input, detected_meta]
     chain_outputs = [manifest, choices, next_button, status, download]
     again.click(request_wipe_batch, [manifest, job, upload_status, batch_pos, picks, batch_size_ctrl, keep_for_season_zip], batch_outputs).then(chain_download, chain_inputs, chain_outputs)
     again.click(lambda s: ("**ما اترفعتش أي حاجة.** الملفات المحلية هي النسخة الوحيدة. لو مسحت دلوقتي هتضيع نهائياً." if s == "none" else "**الرفع فشل أو ما خلصش.** الملفات المحلية ممكن تكون النسخة الوحيدة. لو مسحت دلوقتي هتضيع نهائياً."), [upload_status], [wipe_msg], queue=False)

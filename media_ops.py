@@ -83,23 +83,32 @@ def probe_video_info(video_path: str) -> Tuple[int, int, float, float]:
 
 
 _EP_NUM_PATTERNS = [
-    re.compile(r"[Ss](\d{1,2})[Ee](\d{1,4})"),
-    re.compile(r"(?:^|[\s_\-\[\(.])(?:ep|episode|e)[\s_.\-]*(\d{1,4})(?:v\d+)?(?:[\s_\-\]\)\.\[]|$)", re.IGNORECASE),
-    re.compile(r"-\s*(\d{1,4})(?:v\d+)?\s*[\[\.\-]"),
-    re.compile(r"(?:^|[\s_\-\[\(])(\d{2,4})(?:v\d+)?(?:[\s_\-\]\)\.\[]|$)"),
+    re.compile(r"[Ss](\d{1,2})\s*[Ee](\d{1,4})"),
+    re.compile(r"(?:^|[\s_\-\[\(.])(?:ep|episode|e)[\s_.\-]*0*(\d{1,4})(?:v\d+)?(?:[\s_\-\]\)\.\[\(]|$)", re.IGNORECASE),
+    re.compile(r"الحلقة\s*0*(\d{1,4})"),
+    re.compile(r"(?:^|\s)-\s*0*(\d{1,4})(?:v\d+)?(?:\s|[\[\(\.\-]|$)"),
+    re.compile(r"^0*(\d{1,4})(?:v\d+)?(?:\s*[-._]|$)"),
+    re.compile(r"(?:^|[\s_\-\[\(])0*(\d{1,4})(?:v\d+)?(?:[\s_\-\]\)\.\[]|$)"),
 ]
 
 _RESOLUTION_NUMBERS = {360, 480, 540, 576, 720, 900, 1080, 1440, 2160}
 
 
 def extract_episode_number(name: str) -> Optional[int]:
-    """Best-effort episode number from a fansub filename (S01E05, 'Name - 05', 'Ep 05'...)."""
+    """Best-effort episode number from a fansub filename (S01E05, 'Name - 05 (1080p)', 'Ep 05'...)."""
     stem = Path(name).stem
-    m = _EP_NUM_PATTERNS[0].search(stem)
+    # Strip tech tags (CRC, resolution, codecs, bit-depth, fps, years, Sxx) before fallback scans
+    cleaned = re.sub(r"\[[0-9A-Fa-f]{8}\]", " ", stem)
+    cleaned = re.sub(r"\b\d{3,4}x\d{3,4}\b|\b(?:x|h)\.?26[45]\b|\b(?:10bit|8bit|hi10p?|hevc|avc|\d+fps)\b", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b(?:19\d\d|20[0-3]\d)\b", " ", cleaned)
+
+    m = _EP_NUM_PATTERNS[0].search(cleaned)
     if m:
         return int(m.group(2))
-    for pat in _EP_NUM_PATTERNS[1:]:
-        for mm in pat.finditer(stem):
+    for idx, pat in enumerate(_EP_NUM_PATTERNS[1:], start=1):
+        # For the loosest last pattern, avoid picking S02 or bare numbers inside square/round tech brackets
+        target = re.sub(r"\bS\d{1,2}\b|\[[^\]]*\]|\([^)]*\)", " ", cleaned, flags=re.IGNORECASE) if idx == len(_EP_NUM_PATTERNS) - 1 else cleaned
+        for mm in pat.finditer(target):
             num = int(mm.group(1))
             if num in _RESOLUTION_NUMBERS:
                 continue
@@ -1412,6 +1421,14 @@ def make_season_quality_zips(
     if not non_empty:
         raise FileNotFoundError("لا توجد حلقات MP4 (1080p/720p/480p) جاهزة لضغطها في ملفات ZIP.")
 
+    # Never archive a single standalone episode inside a .zip
+    if all(len(eps) <= 1 for eps in non_empty.values()):
+        if log_cb:
+            log_cb("ℹ️ حلقة واحدة فقط — تم إلغاء الضغط في ZIP (متاحة مباشرة بدون أرشفة).")
+        if progress_cb:
+            progress_cb(100.0, "حلقة واحدة — بدون ZIP ✓", series_dot or "Anime")
+        return {}
+
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     safe_core = dotted_core(series_dot or "Anime") or "Anime"
@@ -1671,4 +1688,203 @@ def torrent_episode_name(
         return ""
     biggest = max(vids, key=lambda f: f[2])
     return clean_torrent_title(Path(biggest[1]).name)["core"]
+
+
+_ANILIST_META_CACHE: Dict[str, Dict[str, Any]] = {}
+_ROMAN_SEASON_MAP = {"II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7}
+
+
+def _anilist_resolve_root(query_title: str) -> Dict[str, Any]:
+    """Query AniList GraphQL to resolve base franchise title + season aliases (cached, 4s timeout)."""
+    q = (query_title or "").strip()
+    if not q or len(q) < 3:
+        return {}
+    key = q.casefold()
+    if key in _ANILIST_META_CACHE:
+        return _ANILIST_META_CACHE[key]
+
+    gql = """
+    query ($search: String) {
+      Media(search: $search, type: ANIME) {
+        id
+        format
+        seasonYear
+        title { romaji english native }
+        synonyms
+        relations {
+          edges {
+            relationType
+            node {
+              id
+              type
+              format
+              seasonYear
+              title { romaji english }
+            }
+          }
+        }
+      }
+    }
+    """
+    try:
+        import json as _json
+        import urllib.request as _ureq
+
+        body = _json.dumps({"query": gql, "variables": {"search": q}}).encode("utf-8")
+        req = _ureq.Request(
+            "https://graphql.anilist.co",
+            data=body,
+            headers={"Content-Type": "application/json", "User-Agent": "Animerza-Batch-Subber/1.0"},
+            method="POST",
+        )
+        with _ureq.urlopen(req, timeout=4.5) as resp:
+            data = _json.loads(resp.read().decode("utf-8", errors="replace"))
+        media = ((data or {}).get("data") or {}).get("Media")
+        if not isinstance(media, dict):
+            _ANILIST_META_CACHE[key] = {}
+            return {}
+
+        cur = media
+        visited = {cur.get("id")}
+        # Walk up up to 3 PREQUEL/PARENT hops (TV prequels only) to find original franchise root
+        for _ in range(3):
+            edges = (cur.get("relations") or {}).get("edges") or []
+            preq = None
+            for ed in edges:
+                node = ed.get("node") or {}
+                if (
+                    ed.get("relationType") in ("PREQUEL", "PARENT")
+                    and node.get("type") == "ANIME"
+                    and node.get("format") in ("TV", "TV_SHORT", "ONA")
+                    and node.get("id") not in visited
+                ):
+                    preq = node
+                    break
+            if not preq:
+                break
+            visited.add(preq.get("id"))
+            body2 = _json.dumps({"query": gql, "variables": {"search": (preq.get("title") or {}).get("romaji") or (preq.get("title") or {}).get("english") or ""}}).encode("utf-8")
+            req2 = _ureq.Request(
+                "https://graphql.anilist.co",
+                data=body2,
+                headers={"Content-Type": "application/json", "User-Agent": "Animerza-Batch-Subber/1.0"},
+                method="POST",
+            )
+            with _ureq.urlopen(req2, timeout=3.5) as resp2:
+                d2 = _json.loads(resp2.read().decode("utf-8", errors="replace"))
+            m2 = ((d2 or {}).get("data") or {}).get("Media")
+            if isinstance(m2, dict) and m2.get("id") not in visited:
+                cur = m2
+                visited.add(m2.get("id"))
+            else:
+                cur = preq
+                break
+
+        root_t = cur.get("title") or {}
+        med_t = media.get("title") or {}
+        base_aliases = [x.strip() for x in (root_t.get("romaji"), root_t.get("english")) if x and x.strip()]
+        season_aliases = [x.strip() for x in (med_t.get("romaji"), med_t.get("english"), *(media.get("synonyms") or [])) if isinstance(x, str) and x.strip()]
+        out = {
+            "base_romaji": (root_t.get("romaji") or "").strip(),
+            "base_english": (root_t.get("english") or "").strip(),
+            "season_romaji": (med_t.get("romaji") or "").strip(),
+            "season_english": (med_t.get("english") or "").strip(),
+            "base_aliases": list(dict.fromkeys(base_aliases)),
+            "season_aliases": list(dict.fromkeys(season_aliases))[:12],
+        }
+        _ANILIST_META_CACHE[key] = out
+        return out
+    except Exception:
+        _ANILIST_META_CACHE[key] = {}
+        return {}
+
+
+def split_anime_season_meta(raw_names: List[str], use_anilist: bool = True) -> Dict[str, Any]:
+    """Extract base anime name (for Mirai/glossary), season label/number (for Mirai selection & naming),
+    and sample episode number from torrent filenames or magnet display name."""
+    candidates = [str(n or "").strip() for n in (raw_names or []) if str(n or "").strip()]
+    if not candidates:
+        return {"base_anime": "", "season_label": "", "season_num": None, "base_aliases": [], "season_aliases": [], "sample_ep": None}
+
+    parsed = clean_torrent_title(candidates[0])
+    raw_series = (parsed.get("series") or "").strip()
+    season_num = parsed.get("season")
+    sample_ep = parsed.get("episode")
+    season_label = f"S{int(season_num):02d}" if season_num else ""
+
+    # Clean trailing Roman numerals like 'Mob Psycho 100 III' or 'Overlord IV'
+    if not season_num and raw_series:
+        m_rom = re.search(r"\s+(II|III|IV|V|VI|VII)$", raw_series)
+        if m_rom and m_rom.group(1) in _ROMAN_SEASON_MAP:
+            season_num = _ROMAN_SEASON_MAP[m_rom.group(1)]
+            season_label = f"S{season_num:02d}"
+            raw_series = raw_series[: m_rom.start()].strip()
+
+    # Check ordinals like '2nd Season', 'Cour 2', 'Part 2' inside raw_series
+    if raw_series:
+        m_ord = re.search(r"(?i)\s+(\d{1,2})(?:st|nd|rd|th)\s+Season(?:\s*(?:Part|Cour)\s*(\d+))?$", raw_series)
+        if m_ord:
+            season_num = season_num or int(m_ord.group(1))
+            part = m_ord.group(2)
+            season_label = f"S{season_num:02d}" + (f".Part{part}" if part else "")
+            raw_series = raw_series[: m_ord.start()].strip(" :-")
+        else:
+            m_pt = re.search(r"(?i)\s+(?:Part|Cour)\s*(\d{1,2})$", raw_series)
+            if m_pt:
+                pt_lbl = m_pt.group(0).strip()
+                season_label = f"{season_label} {pt_lbl}".strip() if season_label else pt_lbl
+                raw_series = raw_series[: m_pt.start()].strip(" :-")
+
+    # Split named arc / subtitle via ':' or ' - ' (e.g. 'Dr. Stone: New World' or 'Tougen Anki - Nikko Kegon no Taki-hen')
+    base_anime = raw_series
+    named_arc = ""
+    if ":" in raw_series:
+        left, right = raw_series.split(":", 1)
+        if len(left.strip()) >= 3 and len(right.strip()) >= 2:
+            base_anime = left.strip()
+            named_arc = right.strip()
+    elif " - " in raw_series:
+        left, right = raw_series.split(" - ", 1)
+        if len(left.strip()) >= 3 and len(right.strip()) >= 3:
+            base_anime = left.strip()
+            named_arc = right.strip()
+
+    if named_arc:
+        season_label = f"S{int(season_num):02d}.{named_arc}" if (season_num and f"S{int(season_num):02d}".lower() not in named_arc.lower()) else named_arc
+
+    base_aliases: List[str] = []
+    season_aliases: List[str] = []
+    if named_arc:
+        season_aliases.append(named_arc)
+
+    if use_anilist and raw_series:
+        al = _anilist_resolve_root(raw_series)
+        if al:
+            base_aliases = al.get("base_aliases") or []
+            season_aliases = list(dict.fromkeys(season_aliases + (al.get("season_aliases") or [])))
+            al_base = al.get("base_romaji") or al.get("base_english") or ""
+            al_seas = al.get("season_romaji") or al.get("season_english") or ""
+            # If torrent had a concatenated named arc without ':' (e.g., 'Kimetsu no Yaiba Hashira Geiko-hen'),
+            # AniList's PREQUEL root accurately identifies the true base anime ('Kimetsu no Yaiba')!
+            if al_base and al_seas and al_base.casefold() != al_seas.casefold():
+                if not named_arc and len(al_base) < len(raw_series) and al_base.casefold() in raw_series.casefold():
+                    arc_tail = raw_series[len(al_base) :].strip(" :-_")
+                    base_anime = raw_series[: len(al_base)].strip()
+                    if arc_tail:
+                        season_label = f"S{int(season_num):02d}.{arc_tail}" if season_num else arc_tail
+                        if arc_tail not in season_aliases:
+                            season_aliases.insert(0, arc_tail)
+                elif not named_arc and not season_label and al_base.casefold() not in raw_series.casefold():
+                    # Root series has a distinct prequel title; keep base_aliases for Mirai search and tag season cleanly
+                    season_label = raw_series
+                    base_anime = al_base
+
+    return {
+        "base_anime": (base_anime or raw_series).strip(),
+        "season_label": season_label.strip(),
+        "season_num": season_num,
+        "base_aliases": base_aliases,
+        "season_aliases": season_aliases,
+        "sample_ep": sample_ep,
+    }
 
