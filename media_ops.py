@@ -1650,8 +1650,7 @@ def clean_torrent_title(raw: str) -> Dict[str, Any]:
                         mtok = re.search(rf"(?<!\d){epn}(?!\d)", s)
                         series_part = s[: mtok.start()] if mtok else s
     series = _NAME_JUNK_RE.sub(" ", series_part)
-    series = re.sub(r"[\-–—]+", " ", series)
-    series = re.sub(r"\s+", " ", series).strip(" .-")
+    series = re.sub(r"\s+", " ", series).strip(" .-–—")
     core = dotted_core(series)
     if season is not None and episode is not None:
         tail = f"S{season:02d}E{episode:02d}"
@@ -1745,20 +1744,25 @@ def _anilist_resolve_root(query_title: str) -> Dict[str, Any]:
             return {}
 
         cur = media
+        earliest_tv = cur if cur.get("format") in ("TV", "TV_SHORT", "ONA") else None
         visited = {cur.get("id")}
-        # Walk up up to 3 PREQUEL/PARENT hops (TV prequels only) to find original franchise root
-        for _ in range(3):
+        # Walk up to 7 PREQUEL/PARENT hops (bridging TV specials like Dr. STONE: Ryuusui) to reach true root
+        for _ in range(7):
             edges = (cur.get("relations") or {}).get("edges") or []
             preq = None
-            for ed in edges:
-                node = ed.get("node") or {}
-                if (
-                    ed.get("relationType") in ("PREQUEL", "PARENT")
-                    and node.get("type") == "ANIME"
-                    and node.get("format") in ("TV", "TV_SHORT", "ONA")
-                    and node.get("id") not in visited
-                ):
-                    preq = node
+            # Prefer TV/TV_SHORT/ONA prequel first; bridge through SPECIAL/OVA only if no direct TV prequel exists
+            for allowed_fmts in (("TV", "TV_SHORT", "ONA"), ("SPECIAL", "OVA")):
+                for ed in edges:
+                    node = ed.get("node") or {}
+                    if (
+                        ed.get("relationType") in ("PREQUEL", "PARENT")
+                        and node.get("type") == "ANIME"
+                        and node.get("format") in allowed_fmts
+                        and node.get("id") not in visited
+                    ):
+                        preq = node
+                        break
+                if preq:
                     break
             if not preq:
                 break
@@ -1773,12 +1777,15 @@ def _anilist_resolve_root(query_title: str) -> Dict[str, Any]:
             with _ureq.urlopen(req2, timeout=3.5) as resp2:
                 d2 = _json.loads(resp2.read().decode("utf-8", errors="replace"))
             m2 = ((d2 or {}).get("data") or {}).get("Media")
-            if isinstance(m2, dict) and m2.get("id") not in visited:
+            if isinstance(m2, dict):
                 cur = m2
                 visited.add(m2.get("id"))
             else:
                 cur = preq
-                break
+            if cur.get("format") in ("TV", "TV_SHORT", "ONA"):
+                earliest_tv = cur
+        if earliest_tv is not None:
+            cur = earliest_tv
 
         root_t = cur.get("title") or {}
         med_t = media.get("title") or {}
@@ -1867,14 +1874,28 @@ def split_anime_season_meta(raw_names: List[str], use_anilist: bool = True) -> D
             # If torrent had a concatenated named arc without ':' (e.g., 'Kimetsu no Yaiba Hashira Geiko-hen'),
             # AniList's PREQUEL root accurately identifies the true base anime ('Kimetsu no Yaiba')!
             if al_base and al_seas and al_base.casefold() != al_seas.casefold():
-                if not named_arc and len(al_base) < len(raw_series) and al_base.casefold() in raw_series.casefold():
-                    arc_tail = raw_series[len(al_base) :].strip(" :-_")
-                    base_anime = raw_series[: len(al_base)].strip()
+                split_prefix = ""
+                if not named_arc and len(al_base) < len(raw_series) and raw_series.casefold().startswith(al_base.casefold()):
+                    split_prefix = al_base
+                elif not named_arc and ":" in al_seas:
+                    cand_pref = al_seas.split(":", 1)[0].strip()
+                    if len(cand_pref) >= 3 and len(cand_pref) < len(raw_series) and raw_series.casefold().startswith(cand_pref.casefold()):
+                        split_prefix = cand_pref
+
+                if split_prefix:
+                    arc_tail = raw_series[len(split_prefix) :].strip(" :-_")
+                    base_anime = raw_series[: len(split_prefix)].strip()
                     if arc_tail:
                         season_label = f"S{int(season_num):02d}.{arc_tail}" if season_num else arc_tail
                         if arc_tail not in season_aliases:
                             season_aliases.insert(0, arc_tail)
-                elif not named_arc and not season_label and al_base.casefold() not in raw_series.casefold():
+                elif (
+                    not named_arc
+                    and not season_label
+                    and al_base.casefold() not in raw_series.casefold()
+                    and ":" not in al_base
+                    and len(al_base) <= len(raw_series)
+                ):
                     # Root series has a distinct prequel title; keep base_aliases for Mirai search and tag season cleanly
                     season_label = raw_series
                     base_anime = al_base

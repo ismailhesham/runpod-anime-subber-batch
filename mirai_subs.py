@@ -126,7 +126,8 @@ def _strip_season_tokens(s: str) -> str:
 
 
 def _arc_tokens_from_hints(base_name: str, season_hint: str, season_aliases: Optional[List[str]]) -> Tuple[List[str], set]:
-    base_toks = {w for w in re.findall(r"[a-z0-9]{3,}", (base_name or "").lower())}
+    base_toks = {w for w in re.findall(r"[a-z0-9]{2,}", (base_name or "").lower())}
+    base_compact = re.sub(r"[^a-z0-9]+", "", (base_name or "").lower())
     stop = {"season", "part", "cour", "arc", "hen", "anime", "the", "and", "for", "with"} | base_toks
     phrases: List[str] = []
     toks: set = set()
@@ -134,11 +135,17 @@ def _arc_tokens_from_hints(base_name: str, season_hint: str, season_aliases: Opt
         s = re.sub(r"\bs(?:eason)?\s*\d+\b|\b\d+(?:st|nd|rd|th)\s*season\b", " ", str(raw or ""), flags=re.I).strip()
         if not s:
             continue
-        # Remove leading base name if present
+        # Remove leading base name if present (even when punctuation/spacing differs like 'Dr.STONE')
         if base_name and s.lower().startswith(base_name.lower()):
             s = s[len(base_name) :].strip(" :-_")
+        elif base_compact:
+            parts = re.split(r"[:\-–—]+", s, maxsplit=1)
+            if parts and re.sub(r"[^a-z0-9]+", "", parts[0].lower()) == base_compact:
+                s = parts[1].strip(" :-_") if len(parts) > 1 else ""
         cleaned = _norm(s)
-        if len(cleaned) >= 4 and not cleaned.isdigit():
+        c_toks = {w for w in re.findall(r"[a-z0-9]{2,}", cleaned) if w not in stop and not w.isdigit()}
+        # Only keep a phrase as an arc phrase if it actually adds non-base, non-stop tokens
+        if len(cleaned) >= 4 and not cleaned.isdigit() and c_toks and re.sub(r"[^a-z0-9]+", "", cleaned) != base_compact:
             phrases.append(cleaned)
         for w in re.findall(r"[a-z0-9]{3,}", s.lower()):
             if w not in stop and not w.isdigit():
@@ -367,8 +374,8 @@ def episode_number_in_name(name: str, anime_name: str = "") -> Optional[int]:
     stem = re.sub(r"(?<=\d)v\d\b|\bpart\s*\d+\b", " ", stem, flags=re.I)
     stem = re.sub(r"\b(?:19\d\d|20[0-3]\d)\b", " ", stem)
 
-    # Priority 1: S02E05 or Ep 05
-    m_se = re.search(r"\bS\d{1,2}\s*E0*(\d{1,4})\b|\bEp(?:isode)?\.?\s*0*(\d{1,4})\b", stem, re.I)
+    # Priority 1: S02E05, [S2 - 05], or Ep 05
+    m_se = re.search(r"\bS\d{1,2}\s*(?:E|[-–—])\s*0*(\d{1,4})\b|\bEp(?:isode)?\.?\s*0*(\d{1,4})\b", stem, re.I)
     if m_se:
         return int(m_se.group(1) or m_se.group(2))
     # Priority 2: ' - 05 ' fansub separator (first match wins, avoids trailing numbers in episode titles)
@@ -398,7 +405,7 @@ def episode_number_in_name(name: str, anime_name: str = "") -> Optional[int]:
 def _file_season_conflict(sub_path_name: str, wanted_season: Optional[int]) -> bool:
     if not wanted_season:
         return False
-    m = re.search(r"\bS0*(\d{1,2})\s*E\d+\b", sub_path_name, re.I)
+    m = re.search(r"\bS0*(\d{1,2})\s*(?:E|[-–—])\s*\d+\b", sub_path_name, re.I)
     if m and int(m.group(1)) != wanted_season:
         return True
     # Also reject conflicting folder names inside multi-season archives (e.g. Season 1/05.ass when S02 is wanted)

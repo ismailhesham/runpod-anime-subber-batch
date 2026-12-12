@@ -49,6 +49,7 @@ from media_ops import (
 )
 from cloud_uploaders import (
     upload_to_xfs_host,
+    upload_to_cloudflare_r2,
     upload_to_pixeldrain,
     upload_to_gofile,
     upload_to_upfiles,
@@ -106,6 +107,11 @@ _SECRET_NAMES = (
     "UP4EVER_API_KEY",
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_CHAT_ID",
+    "R2_ACCOUNT_ID",
+    "R2_ACCESS_KEY_ID",
+    "R2_SECRET_ACCESS_KEY",
+    "R2_BUCKET",
+    "R2_PUBLIC_URL",
     "CF_VAULT_URL",
     "CF_VAULT_USER",
     "CF_VAULT_PASS",
@@ -463,6 +469,11 @@ def load_settings() -> Dict:
         "upfiles_api_key": os.environ.get("UPFILES_API_KEY", ""),
         "telegram_bot_token": os.environ.get("TELEGRAM_BOT_TOKEN", ""),
         "telegram_chat_id": os.environ.get("TELEGRAM_CHAT_ID", ""),
+        "r2_account_id": os.environ.get("R2_ACCOUNT_ID", ""),
+        "r2_access_key_id": os.environ.get("R2_ACCESS_KEY_ID", ""),
+        "r2_secret_access_key": os.environ.get("R2_SECRET_ACCESS_KEY", ""),
+        "r2_bucket": os.environ.get("R2_BUCKET", ""),
+        "r2_public_url": os.environ.get("R2_PUBLIC_URL", ""),
         "cf_vault_url": os.environ.get("CF_VAULT_URL", "https://animerza.marway831.workers.dev"),
         "cf_vault_user": os.environ.get("CF_VAULT_USER", ""),
         "cf_vault_pass": os.environ.get("CF_VAULT_PASS", ""),
@@ -516,6 +527,11 @@ def save_upload_keys(
     upfiles_key_v: str = "",
     tg_bot_token_v: str = "",
     tg_bot_chat_id_v: str = "",
+    r2_acct_v: Optional[str] = None,
+    r2_ak_v: Optional[str] = None,
+    r2_sk_v: Optional[str] = None,
+    r2_bkt_v: Optional[str] = None,
+    r2_pub_v: Optional[str] = None,
 ) -> str:
     cur: Dict[str, Any] = {}
     if SETTINGS_FILE.is_file():
@@ -529,6 +545,10 @@ def save_upload_keys(
         cur["telegram_bot_token"] = tg_bot_token_v.strip()
     if (tg_bot_chat_id_v or "").strip():
         cur["telegram_chat_id"] = tg_bot_chat_id_v.strip()
+    if r2_bkt_v is not None and r2_bkt_v.strip():
+        cur["r2_bucket"] = r2_bkt_v.strip()
+    if r2_pub_v is not None and r2_pub_v.strip():
+        cur["r2_public_url"] = r2_pub_v.strip().rstrip("/")
     SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
     SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
     secrets_payload = {
@@ -543,6 +563,15 @@ def save_upload_keys(
         "TELEGRAM_BOT_TOKEN": tg_bot_token_v,
         "TELEGRAM_CHAT_ID": tg_bot_chat_id_v,
     }
+    for _ek, _ev in (
+        ("R2_ACCOUNT_ID", r2_acct_v),
+        ("R2_ACCESS_KEY_ID", r2_ak_v),
+        ("R2_SECRET_ACCESS_KEY", r2_sk_v),
+        ("R2_BUCKET", r2_bkt_v),
+        ("R2_PUBLIC_URL", r2_pub_v),
+    ):
+        if _ev is not None:
+            secrets_payload[_ek] = _ev
     if (deepseek_key_v or "").strip():
         secrets_payload["DEEPSEEK_API_KEY"] = deepseek_key_v
     _persist_secrets(secrets_payload)
@@ -605,6 +634,11 @@ def _recall_tuple(msg: str):
         c.get("upfiles_api_key", ""),
         c.get("telegram_bot_token", ""),
         c.get("telegram_chat_id", ""),
+        c.get("r2_account_id", ""),
+        c.get("r2_access_key_id", ""),
+        c.get("r2_secret_access_key", ""),
+        c.get("r2_bucket", ""),
+        c.get("r2_public_url", ""),
         c.get("cf_vault_url", "https://animerza.marway831.workers.dev"),
         c.get("cf_vault_user", ""),
         c.get("cf_vault_pass", ""),
@@ -617,7 +651,7 @@ def recall_all_keys():
     c = load_settings()
     has_api = any(str(c.get(k, "")).strip() for k in (
         "dood_api_key", "mp4upload_api_key", "uqload_api_key",
-        "streamwish_api_key", "filemoon_api_key", "api_key",
+        "streamwish_api_key", "filemoon_api_key", "api_key", "r2_access_key_id",
     ))
     if not has_api and c.get("cf_vault_url") and c.get("cf_vault_user") and c.get("cf_vault_pass"):
         try:
@@ -629,6 +663,7 @@ def recall_all_keys():
         c.get("dood_api_key", ""), c.get("mp4upload_api_key", ""), c.get("uqload_api_key", ""),
         c.get("streamwish_api_key", ""), c.get("filemoon_api_key", ""), c.get("pixeldrain_api_key", ""),
         c.get("gofile_api_token", ""), c.get("api_key", ""), c.get("telegram_bot_token", ""),
+        c.get("r2_access_key_id", ""),
     ) if str(k or "").strip())
     msg = f"✅ تم استدعاء {found_n} مفاتيح تلقائياً من الذاكرة الدائمة / متغيرات البيئة." if found_n else "ℹ️ مفيش مفاتيح محفوظة لسه — اكتب رابط Cloudflare Worker + اليوزر والباسورد ودوس استدعاء، أو اكتب مفاتيحك واحفظها."
     return _recall_tuple(msg)
@@ -661,6 +696,11 @@ def cf_vault_pull(vault_url: str, vault_user: str, vault_pass: str):
             clean.get("UPFILES_API_KEY", cur_s.get("upfiles_api_key", "")),
             clean.get("TELEGRAM_BOT_TOKEN", cur_s.get("telegram_bot_token", "")),
             clean.get("TELEGRAM_CHAT_ID", cur_s.get("telegram_chat_id", "")),
+            clean.get("R2_ACCOUNT_ID", cur_s.get("r2_account_id", "")),
+            clean.get("R2_ACCESS_KEY_ID", cur_s.get("r2_access_key_id", "")),
+            clean.get("R2_SECRET_ACCESS_KEY", cur_s.get("r2_secret_access_key", "")),
+            clean.get("R2_BUCKET", cur_s.get("r2_bucket", "")),
+            clean.get("R2_PUBLIC_URL", cur_s.get("r2_public_url", "")),
         )
         return _recall_tuple(f"☁️✅ تم استدعاء {len(keys)} مفتاح من Cloudflare Worker بنجاح وحفظها على البود!")
     except Exception as exc:
@@ -672,9 +712,13 @@ def cf_vault_push(
     dood_k: str, dood_m: str, mp4_k: str, uq_k: str, uq_d: str,
     sw_k: str, fm_k: str, px_k: str, gf_t: str, ds_k: str, uf_k: str = "",
     tg_bt: str = "", tg_cid: str = "",
+    r2_acct: str = "", r2_ak: str = "", r2_sk: str = "", r2_bkt: str = "", r2_pub: str = "",
 ) -> str:
     try:
-        save_upload_keys(dood_k, dood_m, mp4_k, uq_k, uq_d, sw_k, fm_k, px_k, gf_t, ds_k, uf_k, tg_bt, tg_cid)
+        save_upload_keys(
+            dood_k, dood_m, mp4_k, uq_k, uq_d, sw_k, fm_k, px_k, gf_t, ds_k, uf_k, tg_bt, tg_cid,
+            r2_acct, r2_ak, r2_sk, r2_bkt, r2_pub,
+        )
         _persist_secrets({"CF_VAULT_URL": vault_url, "CF_VAULT_USER": vault_user, "CF_VAULT_PASS": vault_pass})
         c = load_settings()
         payload_keys = {
@@ -691,6 +735,11 @@ def cf_vault_push(
             "UPFILES_API_KEY": c.get("upfiles_api_key", ""),
             "TELEGRAM_BOT_TOKEN": c.get("telegram_bot_token", ""),
             "TELEGRAM_CHAT_ID": c.get("telegram_chat_id", ""),
+            "R2_ACCOUNT_ID": c.get("r2_account_id", ""),
+            "R2_ACCESS_KEY_ID": c.get("r2_access_key_id", ""),
+            "R2_SECRET_ACCESS_KEY": c.get("r2_secret_access_key", ""),
+            "R2_BUCKET": c.get("r2_bucket", ""),
+            "R2_PUBLIC_URL": c.get("r2_public_url", ""),
         }
         payload_keys = {k: str(v).strip() for k, v in payload_keys.items() if str(v or "").strip()}
         res = _cf_vault_call(vault_url, vault_user, vault_pass, "set", keys=payload_keys)
@@ -724,6 +773,11 @@ def import_secrets_json(file_obj):
                 payload.get("UPFILES_API_KEY", cur_s.get("upfiles_api_key", "")),
                 payload.get("TELEGRAM_BOT_TOKEN", cur_s.get("telegram_bot_token", "")),
                 payload.get("TELEGRAM_CHAT_ID", cur_s.get("telegram_chat_id", "")),
+                payload.get("R2_ACCOUNT_ID", cur_s.get("r2_account_id", "")),
+                payload.get("R2_ACCESS_KEY_ID", cur_s.get("r2_access_key_id", "")),
+                payload.get("R2_SECRET_ACCESS_KEY", cur_s.get("r2_secret_access_key", "")),
+                payload.get("R2_BUCKET", cur_s.get("r2_bucket", "")),
+                payload.get("R2_PUBLIC_URL", cur_s.get("r2_public_url", "")),
             )
         return _recall_tuple("✅ تم استيراد وحفظ كل المفاتيح من الملف بنجاح!")
     except Exception as exc:
@@ -734,8 +788,12 @@ def export_secrets_package(
     dood_k: str, dood_m: str, mp4_k: str, uq_k: str, uq_d: str,
     sw_k: str, fm_k: str, px_k: str, gf_t: str, ds_k: str, uf_k: str = "",
     tg_bt: str = "", tg_cid: str = "",
+    r2_acct: str = "", r2_ak: str = "", r2_sk: str = "", r2_bkt: str = "", r2_pub: str = "",
 ):
-    save_upload_keys(dood_k, dood_m, mp4_k, uq_k, uq_d, sw_k, fm_k, px_k, gf_t, ds_k, uf_k, tg_bt, tg_cid)
+    save_upload_keys(
+        dood_k, dood_m, mp4_k, uq_k, uq_d, sw_k, fm_k, px_k, gf_t, ds_k, uf_k, tg_bt, tg_cid,
+        r2_acct, r2_ak, r2_sk, r2_bkt, r2_pub,
+    )
     c = load_settings()
     env_pairs = [
         ("DEEPSEEK_API_KEY", c.get("api_key", "")),
@@ -751,6 +809,11 @@ def export_secrets_package(
         ("UPFILES_API_KEY", c.get("upfiles_api_key", "")),
         ("TELEGRAM_BOT_TOKEN", c.get("telegram_bot_token", "")),
         ("TELEGRAM_CHAT_ID", c.get("telegram_chat_id", "")),
+        ("R2_ACCOUNT_ID", c.get("r2_account_id", "")),
+        ("R2_ACCESS_KEY_ID", c.get("r2_access_key_id", "")),
+        ("R2_SECRET_ACCESS_KEY", c.get("r2_secret_access_key", "")),
+        ("R2_BUCKET", c.get("r2_bucket", "")),
+        ("R2_PUBLIC_URL", c.get("r2_public_url", "")),
     ]
     env_txt = "\n".join(f"{k}={v}" for k, v in env_pairs if str(v or "").strip())
     export_path = _SECRETS_FILE if _SECRETS_FILE.is_file() else _LOCAL_SECRETS_FILE
@@ -822,12 +885,14 @@ def save_upload_conc_pref(val) -> None:
 def save_hosts_pref(
     d_on: bool, m_on: bool, u_on: bool, s_on: bool, f_on: bool,
     p_on: bool, g_on: bool, uf_on: bool, tg_bot_on: bool,
+    r2_on: bool = False,
 ) -> None:
     try:
         cur: Dict[str, Any] = {}
         if SETTINGS_FILE.is_file():
             cur = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         cur["hosts"] = {
+            "r2": bool(r2_on),
             "dood": bool(d_on),
             "mp4upload": bool(m_on),
             "uqload": bool(u_on),
@@ -2351,13 +2416,15 @@ def step2_approve_and_upload(
     enable_upfiles: bool = False, upfiles_key: str = "",
     upload_concurrency: int = 5,
     send_tg_bot: bool = True, tg_bot_token: str = "", tg_bot_chat_id: str = "",
+    enable_r2: bool = False, r2_account_id: str = "", r2_access_key: str = "",
+    r2_secret_key: str = "", r2_bucket: str = "", r2_public_url: str = "",
 ):
     def _set_state(value: str) -> None:
         if status_box is not None:
             status_box["state"] = value
 
     any_host = any((
-        enable_dood, enable_mp4upload, enable_uqload,
+        enable_r2, enable_dood, enable_mp4upload, enable_uqload,
         enable_streamwish, enable_filemoon, enable_pixeldrain,
         enable_gofile, enable_upfiles, enable_telegram,
     ))
@@ -2385,11 +2452,18 @@ def step2_approve_and_upload(
     pixeldrain_key = (pixeldrain_key or "").strip() or _saved_cfg.get("pixeldrain_api_key", "")
     gofile_token = (gofile_token or "").strip() or _saved_cfg.get("gofile_api_token", "")
     upfiles_key = (upfiles_key or "").strip() or _saved_cfg.get("upfiles_api_key", "")
+    r2_account_id = (r2_account_id or "").strip() or _saved_cfg.get("r2_account_id", "")
+    r2_access_key = (r2_access_key or "").strip() or _saved_cfg.get("r2_access_key_id", "")
+    r2_secret_key = (r2_secret_key or "").strip() or _saved_cfg.get("r2_secret_access_key", "")
+    r2_bucket = (r2_bucket or "").strip() or _saved_cfg.get("r2_bucket", "")
+    r2_public_url = (r2_public_url or "").strip() or _saved_cfg.get("r2_public_url", "")
     save_upload_keys(
         dood_api_key, dood_mirror,
         mp4upload_key, uqload_key, uqload_domain,
         streamwish_key, filemoon_key, pixeldrain_key, gofile_token,
         upfiles_key_v=upfiles_key,
+        r2_acct_v=r2_account_id, r2_ak_v=r2_access_key, r2_sk_v=r2_secret_key,
+        r2_bkt_v=r2_bucket, r2_pub_v=r2_public_url,
     )
 
     logs: List[str] = []
@@ -2471,7 +2545,14 @@ def step2_approve_and_upload(
             raise res_box["err"]  # type: ignore[misc]
         return res_box.get("val")
 
+    _r2_raw_prefix = (series_pick if series_pick and series_pick != SERIES_NEW_OPT else series_name) or Path(job_state.get("folder", "")).name
+    _r2_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(_r2_raw_prefix or "")).strip("-") or "episodes"
+
     host_specs: List[Tuple[str, bool, Callable[..., Dict[str, str]]]] = [
+        ("Cloudflare R2", enable_r2, lambda p, log_cb, progress_cb: upload_to_cloudflare_r2(
+            p, r2_account_id, r2_access_key, r2_secret_key, r2_bucket, r2_public_url,
+            key_prefix=_r2_slug, log_cb=log_cb, progress_cb=progress_cb,
+        )),
         ("Dood", enable_dood, lambda p, log_cb, progress_cb: upload_to_xfs_host(
             "dood", p, dood_api_key, domain_override=dood_mirror or "https://playmogo.com",
             log_cb=log_cb, progress_cb=progress_cb,
@@ -3609,8 +3690,9 @@ def _build_clear_flow(cfg, demo=None):
         batch_size_ctrl = gr.Slider(1, 24, value=_clamp_batch_size(cfg.get("batch_size", BATCH_SIZE)), step=1, label="عدد الحلقات في الدفعة (الرفع يبدأ فور انتهاء الدفعة — الافتراضي 10، وحتى 24)")
         listed_source = gr.State("")
         _saved_hosts = cfg.get("hosts") or {}
-        _host_choices = ["Dood / Playmogo", "Mp4upload", "Streamwish", "Filemoon", "Pixeldrain", "GoFile", "UpFiles", "Uqload"]
+        _host_choices = ["Cloudflare R2 (مباشر للمشغل)", "Dood / Playmogo", "Mp4upload", "Streamwish", "Filemoon", "Pixeldrain", "GoFile", "UpFiles", "Uqload"]
         _host_key_pairs = [
+            ("Cloudflare R2 (مباشر للمشغل)", "r2"),
             ("Dood / Playmogo", "dood"),
             ("Mp4upload", "mp4upload"),
             ("Streamwish", "streamwish"),
@@ -3719,6 +3801,7 @@ def _build_clear_flow(cfg, demo=None):
             extra_480p = gr.Checkbox(value=bool(cfg.get("extra_480p", True)), label="📱 استخراج جودة 480p بعد الحرق")
         gr.Markdown("**الرفع التلقائي على السيرفرات:** علّم على السيرفرات اللي عايز ترفع عليها وتستخرج روابط التضمين والتحميل تلقائياً بعد الحرق:")
         with gr.Row():
+            r2 = gr.Checkbox(value=bool(_saved_hosts.get("r2", False)), label="☁️ Cloudflare R2 (مشاهدة مباشرة للمشغل)")
             dood = gr.Checkbox(value=bool(_saved_hosts.get("dood", True)), label="Dood / Playmogo")
             mp4upload = gr.Checkbox(value=bool(_saved_hosts.get("mp4upload", True)), label="Mp4upload")
             uqload = gr.Checkbox(value=bool(_saved_hosts.get("uqload", False)), label="Uqload")
@@ -3754,6 +3837,14 @@ def _build_clear_flow(cfg, demo=None):
                 px_key = gr.Textbox(value=cfg.get("pixeldrain_api_key",""), type="password", label="Pixeldrain API Key (اختياري)")
                 gf_token = gr.Textbox(value=cfg.get("gofile_api_token",""), type="password", label="GoFile API Token (اختياري)")
                 upfiles_key = gr.Textbox(value=cfg.get("upfiles_api_key",""), type="password", label="UpFiles API Key (للربح)")
+            gr.Markdown("**☁️ سيرفر Cloudflare R2 (رابط `.mp4` مباشر بدون إعلانات — يشتغل في مشغل موقعك مباشرة):**")
+            with gr.Row():
+                r2_account_id = gr.Textbox(value=cfg.get("r2_account_id",""), label="R2 Account ID", placeholder="مثال: e4886428c9c3c57db...")
+                r2_bucket = gr.Textbox(value=cfg.get("r2_bucket",""), label="R2 Bucket Name", placeholder="مثال: animerza-videos")
+                r2_public_url = gr.Textbox(value=cfg.get("r2_public_url",""), label="R2 Public URL (رابط البث العام)", placeholder="https://pub-xxxx.r2.dev أو https://cdn.yoursite.com")
+            with gr.Row():
+                r2_access_key = gr.Textbox(value=cfg.get("r2_access_key_id",""), type="password", label="R2 Access Key ID")
+                r2_secret_key = gr.Textbox(value=cfg.get("r2_secret_access_key",""), type="password", label="R2 Secret Access Key")
             with gr.Row():
                 save_keys_btn = gr.Button("💾 حفظ كل المفاتيح والدومينات", variant="primary")
                 recall_keys_btn = gr.Button("🔄 استدعاء المفاتيح المحفوظة الآن", variant="secondary")
@@ -3802,6 +3893,7 @@ def _build_clear_flow(cfg, demo=None):
         with gr.Accordion("روابط السيرفرات + إعادة الرفع اليدوي", open=True):
             gr.Markdown("الرفع بيحصل **تلقائياً** بعد الحرق. لو حابب تضيف سيرفر زيادة أو تعيد الرفع بعد ما خلص، علّم عليه واضغط الزرار:")
             with gr.Row():
+                m_r2 = gr.Checkbox(value=False, label="☁️ Cloudflare R2 (مباشر)")
                 m_dood = gr.Checkbox(value=False, label="Dood / Playmogo")
                 m_mp4upload = gr.Checkbox(value=False, label="Mp4upload")
                 m_uqload = gr.Checkbox(value=False, label="Uqload")
@@ -4018,7 +4110,11 @@ def _build_clear_flow(cfg, demo=None):
                    gr.update(visible=failed),gr.update(visible=not failed and not complete),gr.update(visible=complete))
         if completed:
             _delete_batch_subs(items, selection)
-    key_inputs = [dood_key, dood_mirror, mp4_key, uq_key, uq_domain, sw_key, fm_key, px_key, gf_token, key, upfiles_key, tg_bot_token, tg_bot_chat_id]
+    key_inputs = [
+        dood_key, dood_mirror, mp4_key, uq_key, uq_domain, sw_key, fm_key, px_key, gf_token,
+        key, upfiles_key, tg_bot_token, tg_bot_chat_id,
+        r2_account_id, r2_access_key, r2_secret_key, r2_bucket, r2_public_url,
+    ]
     cf_inputs = [cf_vault_url, cf_vault_user, cf_vault_pass]
     recall_outputs = key_inputs + cf_inputs + [save_keys_status]
     save_keys_btn.click(save_upload_keys, key_inputs, [save_keys_status], queue=False)
@@ -4038,16 +4134,17 @@ def _build_clear_flow(cfg, demo=None):
             by_key["dood"], by_key["mp4upload"], by_key["uqload"],
             by_key["streamwish"], by_key["filemoon"], by_key["pixeldrain"],
             by_key["gofile"], by_key["upfiles"], bool(tg_bot_val),
+            r2_on=by_key["r2"],
         )
         return tuple(flags)
 
     ap_hosts.change(
         _sync_ap_hosts_to_step2,
         [ap_hosts, tg_bot_send],
-        [dood, mp4upload, streamwish, filemoon, pixeldrain, gofile, upfiles, uqload],
+        [r2, dood, mp4upload, streamwish, filemoon, pixeldrain, gofile, upfiles, uqload],
         queue=False,
     )
-    host_pref_cbs = [dood, mp4upload, uqload, streamwish, filemoon, pixeldrain, gofile, upfiles, tg_bot_send]
+    host_pref_cbs = [dood, mp4upload, uqload, streamwish, filemoon, pixeldrain, gofile, upfiles, tg_bot_send, r2]
     for _hcb in host_pref_cbs:
         _hcb.change(save_hosts_pref, host_pref_cbs, [], queue=False)
 
@@ -4064,6 +4161,7 @@ def _build_clear_flow(cfg, demo=None):
         tg_upload, series, series_picker,
         upload_conc,
         tg_bot_send, tg_bot_token, tg_bot_chat_id,
+        r2, r2_account_id, r2_access_key, r2_secret_key, r2_bucket, r2_public_url,
     ]
     manual_upload_args = [
         job,
@@ -4078,17 +4176,19 @@ def _build_clear_flow(cfg, demo=None):
         m_tg_upload, series, series_picker,
         m_upload_conc,
         m_tg_bot_send, tg_bot_token, tg_bot_chat_id,
+        m_r2, r2_account_id, r2_access_key, r2_secret_key, r2_bucket, r2_public_url,
     ]
     def auto_upload(
         job_state,
         d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
         uf_on, uf_key, tg_v, anime, pick, u_conc_v=5,
         tg_bot_on=True, tg_bt="", tg_cid="",
+        r2_on=False, r2_acct="", r2_ak="", r2_sk="", r2_bkt="", r2_pub="",
     ):
         if not job_state or not job_state.get("files"):
             yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), "failed"
             return
-        if not any((d_on, m_on, u_on, s_on, f_on, p_on, g_on, uf_on, tg_v)):
+        if not any((r2_on, d_on, m_on, u_on, s_on, f_on, p_on, g_on, uf_on, tg_v)):
             yield gr.skip(), gr.skip(), "", "", "ℹ️ مفيش وجهة رفع متعلمة — النتائج محفوظة محلياً. تقدر ترفعها يدوياً من قسم «روابط السيرفرات».", "", gr.skip(), "none"
             return
         yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.update(visible=True), "pending"
@@ -4099,6 +4199,8 @@ def _build_clear_flow(cfg, demo=None):
                 d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
                 tg_v, anime, pick, status_box=box, enable_upfiles=uf_on, upfiles_key=uf_key, upload_concurrency=u_conc_v,
                 send_tg_bot=tg_bot_on, tg_bot_token=tg_bt, tg_bot_chat_id=tg_cid,
+                enable_r2=r2_on, r2_account_id=r2_acct, r2_access_key=r2_ak,
+                r2_secret_key=r2_sk, r2_bucket=r2_bkt, r2_public_url=r2_pub,
             ):
                 yield hud, log_txt, watch_txt, dl_txt, links_txt, bulk_txt, gr.skip(), gr.skip()
         finally:
@@ -4109,6 +4211,7 @@ def _build_clear_flow(cfg, demo=None):
         d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
         uf_on, uf_key, tg_v, anime, pick, u_conc_v=5,
         tg_bot_on=True, tg_bt="", tg_cid="",
+        r2_on=False, r2_acct="", r2_ak="", r2_sk="", r2_bkt="", r2_pub="",
     ):
         box = {}
         for hud, log_txt, watch_txt, dl_txt, links_txt, bulk_txt in step2_approve_and_upload(
@@ -4116,6 +4219,8 @@ def _build_clear_flow(cfg, demo=None):
             d_on, d_key, d_mir, m_on, m_key, u_on, u_key, u_dom, s_on, s_key, f_on, f_key, p_on, p_key, g_on, g_tok,
             tg_v, anime, pick, status_box=box, enable_upfiles=uf_on, upfiles_key=uf_key, upload_concurrency=u_conc_v,
             send_tg_bot=tg_bot_on, tg_bot_token=tg_bt, tg_bot_chat_id=tg_cid,
+            enable_r2=r2_on, r2_account_id=r2_acct, r2_access_key=r2_ak,
+            r2_secret_key=r2_sk, r2_bucket=r2_bkt, r2_public_url=r2_pub,
         ):
             yield hud, log_txt, watch_txt, dl_txt, links_txt, bulk_txt, gr.skip()
         yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), box.get("state", "failed") if box.get("state") != "pending" else "failed"
@@ -4159,8 +4264,8 @@ def _build_clear_flow(cfg, demo=None):
         tg_login_btn.click(fn=tgchan.ui_complete_login, inputs=[tg_code, tg_password], outputs=[tg_status])
         tg_setup_btn.click(fn=tgchan.ui_ensure_channel, inputs=[tg_channel_title], outputs=[tg_status])
         tg_setup_btn.click(fn=lambda: gr.update(value=bool(tgchan.is_ready())), outputs=[tg_upload], queue=False)
-    step2_cbs = [dood, mp4upload, uqload, streamwish, filemoon, pixeldrain, gofile, upfiles, tg_bot_send, tg_upload, upload_conc]
-    step4_cbs = [m_dood, m_mp4upload, m_uqload, m_streamwish, m_filemoon, m_pixeldrain, m_gofile, m_upfiles, m_tg_bot_send, m_tg_upload, m_upload_conc]
+    step2_cbs = [r2, dood, mp4upload, uqload, streamwish, filemoon, pixeldrain, gofile, upfiles, tg_bot_send, tg_upload, upload_conc]
+    step4_cbs = [m_r2, m_dood, m_mp4upload, m_uqload, m_streamwish, m_filemoon, m_pixeldrain, m_gofile, m_upfiles, m_tg_bot_send, m_tg_upload, m_upload_conc]
     start.click(lambda *vals: tuple(vals), step2_cbs, step4_cbs, queue=False)
     upload_conc.change(save_upload_conc_pref, [upload_conc], [], queue=False)
     m_upload_conc.change(save_upload_conc_pref, [m_upload_conc], [], queue=False)
@@ -4379,6 +4484,7 @@ def _build_clear_flow(cfg, demo=None):
         d_key, d_mir, m_key, u_key, u_dom, s_key, f_key, p_key, g_tok, uf_key, u_conc_v,
         tg_bt, tg_cid, zip_uf_on, zip_gf_on, zip_px_on,
         season_val="", d_meta=None,
+        r2_acct="", r2_ak="", r2_sk="", r2_bkt="", r2_pub="",
     ):
         anime_eff = _resolve_series_name(selected_series, anime)
         try:
@@ -4449,6 +4555,7 @@ def _build_clear_flow(cfg, demo=None):
             slices = [ordered[p:p + bsz_n] for p in range(0, len(ordered), bsz_n)]
 
         sel_h = set(ap_hosts_sel or [])
+        r2_on = "Cloudflare R2 (مباشر للمشغل)" in sel_h
         d_on = "Dood / Playmogo" in sel_h
         m_on = "Mp4upload" in sel_h
         sw_on = "Streamwish" in sel_h
@@ -4570,7 +4677,7 @@ def _build_clear_flow(cfg, demo=None):
                     val = val.get("value")
                 return str(val) if isinstance(val, str) and val else prev
 
-            if any((d_on, m_on, uq_on, sw_on, fm_on, px_on, gf_on, uf_on)):
+            if any((r2_on, d_on, m_on, uq_on, sw_on, fm_on, px_on, gf_on, uf_on)):
                 b_w, b_d, b_r, b_b = "", "", "", ""
                 for hud_u, log_u, w_u, d_u, r_u, b_u in step2_approve_and_upload(
                     b_job,
@@ -4585,6 +4692,12 @@ def _build_clear_flow(cfg, demo=None):
                     enable_upfiles=uf_on, upfiles_key=uf_key or cur_s.get("upfiles_api_key", ""),
                     upload_concurrency=u_conc_v,
                     send_tg_bot=bool(ap_bot_on), tg_bot_token=tg_bt, tg_bot_chat_id=tg_cid,
+                    enable_r2=r2_on,
+                    r2_account_id=r2_acct or cur_s.get("r2_account_id", ""),
+                    r2_access_key=r2_ak or cur_s.get("r2_access_key_id", ""),
+                    r2_secret_key=r2_sk or cur_s.get("r2_secret_access_key", ""),
+                    r2_bucket=r2_bkt or cur_s.get("r2_bucket", ""),
+                    r2_public_url=r2_pub or cur_s.get("r2_public_url", ""),
                 ):
                     b_w = _unwrap_str(w_u, b_w)
                     b_d = _unwrap_str(d_u, b_d)
@@ -4676,6 +4789,7 @@ def _build_clear_flow(cfg, demo=None):
         dood_key, dood_mirror, mp4_key, uq_key, uq_domain, sw_key, fm_key, px_key, gf_token, upfiles_key, upload_conc,
         tg_bot_token, tg_bot_chat_id, sz_upfiles, sz_gofile, sz_pixeldrain,
         season_input, detected_meta,
+        r2_account_id, r2_access_key, r2_secret_key, r2_bucket, r2_public_url,
     ]
     autopilot_outputs = [
         progress, logs, preview, videos, ass, job, en_files,

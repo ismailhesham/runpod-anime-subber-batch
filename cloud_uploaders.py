@@ -1,11 +1,17 @@
-"""Multi-host cloud uploaders (XFileSharing hosts + Pixeldrain + GoFile) with live curl progress."""
+"""Multi-host cloud uploaders (XFileSharing hosts + Cloudflare R2 + Pixeldrain + GoFile) with live progress."""
+import datetime
+import hashlib
+import hmac
 import json
+import mimetypes
 import os
 import re
 import subprocess
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -344,4 +350,233 @@ def upload_to_upfiles(
         "filecode": fcode,
         "embed_url": "",
         "download_url": dl_url,
+    }
+
+
+def _clean_r2_account_id(raw: str) -> str:
+    s = (raw or "").strip().rstrip("/")
+    m = re.search(r"([0-9a-f]{20,})\.r2\.cloudflarestorage\.com", s, re.I)
+    if m:
+        return m.group(1)
+    s = re.sub(r"^https?://", "", s, flags=re.I)
+    return s.split(".", 1)[0].split("/", 1)[0].strip()
+
+
+def _sigv4_sign(key: bytes, msg: str) -> bytes:
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _r2_s3_request(
+    method: str,
+    account_id: str,
+    access_key: str,
+    secret_key: str,
+    canonical_uri: str,
+    query_params: Optional[List[Tuple[str, str]]] = None,
+    body: bytes = b"",
+    content_type: str = "",
+    timeout: int = 120,
+) -> Tuple[int, Dict[str, str], bytes]:
+    host = f"{account_id}.r2.cloudflarestorage.com"
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now.strftime("%Y%m%d")
+    region = "auto"
+    service = "s3"
+
+    payload_hash = hashlib.sha256(body).hexdigest()
+    q_pairs = sorted(query_params or [], key=lambda kv: (kv[0], kv[1]))
+    canonical_qs = "&".join(
+        f"{urllib.parse.quote(k, safe='-_.~')}={urllib.parse.quote(v, safe='-_.~')}"
+        for k, v in q_pairs
+    )
+
+    sign_headers: List[Tuple[str, str]] = [
+        ("host", host),
+        ("x-amz-content-sha256", payload_hash),
+        ("x-amz-date", amz_date),
+    ]
+    if content_type:
+        sign_headers.append(("content-type", content_type))
+    sign_headers.sort(key=lambda kv: kv[0])
+
+    canonical_headers = "".join(f"{k}:{v}\n" for k, v in sign_headers)
+    signed_headers_str = ";".join(k for k, _ in sign_headers)
+
+    canonical_request = "\n".join([
+        method.upper(),
+        canonical_uri,
+        canonical_qs,
+        canonical_headers,
+        signed_headers_str,
+        payload_hash,
+    ])
+    cred_scope = f"{date_stamp}/{region}/{service}/aws4_request"
+    string_to_sign = "\n".join([
+        "AWS4-HMAC-SHA256",
+        amz_date,
+        cred_scope,
+        hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+    ])
+
+    k_date = _sigv4_sign(("AWS4" + secret_key).encode("utf-8"), date_stamp)
+    k_region = _sigv4_sign(k_date, region)
+    k_service = _sigv4_sign(k_region, service)
+    k_signing = _sigv4_sign(k_service, "aws4_request")
+    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    auth_header = (
+        f"AWS4-HMAC-SHA256 Credential={access_key}/{cred_scope}, "
+        f"SignedHeaders={signed_headers_str}, Signature={signature}"
+    )
+
+    url = f"https://{host}{canonical_uri}"
+    if canonical_qs:
+        url = f"{url}?{canonical_qs}"
+
+    req_headers: Dict[str, str] = {
+        "Host": host,
+        "x-amz-content-sha256": payload_hash,
+        "x-amz-date": amz_date,
+        "Authorization": auth_header,
+        "User-Agent": "Animerza-R2-Uploader/1.0",
+    }
+    if content_type:
+        req_headers["Content-Type"] = content_type
+
+    req = urllib.request.Request(url, data=(body if method.upper() in ("POST", "PUT") else None), headers=req_headers, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, hdrs, resp.read()
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Cloudflare R2 HTTP {exc.code}: {err_body[:320]}") from exc
+
+
+def upload_to_cloudflare_r2(
+    local_file: str,
+    account_id: str,
+    access_key_id: str,
+    secret_access_key: str,
+    bucket: str,
+    public_url: str,
+    key_prefix: str = "episodes",
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[ProgressCallback] = None,
+) -> Dict[str, str]:
+    """Upload a video directly to Cloudflare R2 (pure-Python AWS SigV4 + S3 Multipart) and return direct stream URLs."""
+    acct = _clean_r2_account_id(account_id)
+    ak = (access_key_id or "").strip()
+    sk = (secret_access_key or "").strip()
+    bkt = (bucket or "").strip().strip("/")
+    pub = (public_url or "").strip().rstrip("/")
+    if pub and not pub.startswith(("http://", "https://")):
+        pub = "https://" + pub
+
+    if not (acct and ak and sk and bkt and pub):
+        raise ValueError(
+            "بيانات Cloudflare R2 ناقصة: أدخل Account ID و Access Key ID و Secret Access Key و Bucket و Public URL."
+        )
+
+    fpath = Path(local_file)
+    fname = fpath.name
+    size = fpath.stat().st_size
+    if size <= 0:
+        raise ValueError(f"الملف فاضي: {fname}")
+
+    prefix_clean = (key_prefix or "").strip("/")
+    obj_key = f"{prefix_clean}/{fname}" if prefix_clean else fname
+    bkt_enc = urllib.parse.quote(bkt, safe="-_.~")
+    key_enc = urllib.parse.quote(obj_key, safe="/-_.~")
+    canonical_uri = f"/{bkt_enc}/{key_enc}"
+    ctype = mimetypes.guess_type(fname)[0] or ("video/mp4" if fname.lower().endswith(".mp4") else "application/octet-stream")
+
+    if log_cb:
+        log_cb(f"[Cloudflare R2] جاري رفع {fname} ({size / 1048576:.1f} MB) إلى {bkt}/{obj_key}...")
+    if progress_cb:
+        progress_cb(1.0, "بدء الرفع على Cloudflare R2...", fname)
+
+    chunk_size = 32 * 1024 * 1024  # 32 MB parts (keeps RAM low & supports retry per part)
+    if size <= chunk_size:
+        data = fpath.read_bytes()
+        _r2_s3_request(
+            "PUT", acct, ak, sk, canonical_uri,
+            body=data, content_type=ctype, timeout=300,
+        )
+        if progress_cb:
+            progress_cb(100.0, "اكتمل الرفع على Cloudflare R2 ✓", fname)
+    else:
+        _, _, init_xml = _r2_s3_request(
+            "POST", acct, ak, sk, canonical_uri,
+            query_params=[("uploads", "")],
+            content_type=ctype, timeout=60,
+        )
+        m_uid = re.search(r"<UploadId>([^<]+)</UploadId>", init_xml.decode("utf-8", errors="replace"))
+        if not m_uid:
+            raise RuntimeError(f"Cloudflare R2 CreateMultipartUpload failed: {init_xml[:200]!r}")
+        upload_id = m_uid.group(1).strip()
+
+        parts_meta: List[Tuple[int, str]] = []
+        uploaded_bytes = 0
+        try:
+            with fpath.open("rb") as fh:
+                part_no = 1
+                while True:
+                    buf = fh.read(chunk_size)
+                    if not buf:
+                        break
+                    last_err: Optional[Exception] = None
+                    etag = ""
+                    for _attempt in range(3):
+                        try:
+                            _, hdrs, _ = _r2_s3_request(
+                                "PUT", acct, ak, sk, canonical_uri,
+                                query_params=[("partNumber", str(part_no)), ("uploadId", upload_id)],
+                                body=buf, timeout=300,
+                            )
+                            etag = (hdrs.get("etag") or "").strip()
+                            last_err = None
+                            break
+                        except Exception as exc:
+                            last_err = exc
+                    if last_err is not None:
+                        raise last_err
+                    if not etag:
+                        raise RuntimeError(f"Cloudflare R2 part {part_no} missing ETag")
+                    parts_meta.append((part_no, etag))
+                    uploaded_bytes += len(buf)
+                    part_no += 1
+                    if progress_cb:
+                        pct = min(98.0, (uploaded_bytes / size) * 100.0)
+                        progress_cb(pct, f"رفع على Cloudflare R2 ({uploaded_bytes / 1048576:.0f}/{size / 1048576:.0f} MB)", fname)
+
+            root_el = ET.Element("CompleteMultipartUpload")
+            for p_num, p_etag in parts_meta:
+                part_el = ET.SubElement(root_el, "Part")
+                ET.SubElement(part_el, "PartNumber").text = str(p_num)
+                ET.SubElement(part_el, "ETag").text = p_etag
+            complete_body = ET.tostring(root_el, encoding="utf-8")
+            _r2_s3_request(
+                "POST", acct, ak, sk, canonical_uri,
+                query_params=[("uploadId", upload_id)],
+                body=complete_body, content_type="application/xml", timeout=120,
+            )
+        except Exception:
+            try:
+                _r2_s3_request(
+                    "DELETE", acct, ak, sk, canonical_uri,
+                    query_params=[("uploadId", upload_id)], timeout=30,
+                )
+            except Exception:
+                pass
+            raise
+        if progress_cb:
+            progress_cb(100.0, "اكتمل الرفع على Cloudflare R2 ✓", fname)
+
+    direct_url = f"{pub}/{key_enc}"
+    return {
+        "filecode": obj_key,
+        "embed_url": direct_url,
+        "download_url": direct_url,
     }

@@ -33,12 +33,17 @@ SECRET_KEYS = (
     "UP4EVER_API_KEY",
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_CHAT_ID",
+    "R2_ACCOUNT_ID",
+    "R2_ACCESS_KEY_ID",
+    "R2_SECRET_ACCESS_KEY",
 )
 
 SETTING_MAP = {
     "DOOD_MIRROR": "dood_mirror",
     "UQLOAD_DOMAIN": "uqload_domain",
     "WP_SITE_URL": "wp_site_url",
+    "R2_BUCKET": "r2_bucket",
+    "R2_PUBLIC_URL": "r2_public_url",
 }
 
 GLOSSARY_DIR = Path(os.environ.get("RUNPOD_GLOSSARY_ROOT", "/workspace/glossaries"))
