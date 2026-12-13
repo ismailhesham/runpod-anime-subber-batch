@@ -3969,6 +3969,186 @@ def _apply_bulk_arabic_uploads(uploaded_files: Any, items: Any, selections: Any,
     return updated, gr.update(visible=show_box), "\n\n".join(msg_parts), pr, en_f, None
 
 
+def _handoff_target_dd(items: Any, selections: Any):
+    """Build episode choices for the pasted-subtitle dropdown, defaulting to the first episode missing Arabic."""
+    choices_dd: List[Tuple[str, str]] = []
+    first_missing = None
+    for it in (items or []):
+        lbl = f"{it.get('ep_label') or 'EP'} — {it.get('name', '')}"
+        p = str(it.get("path") or "")
+        if not p:
+            continue
+        choices_dd.append((lbl, p))
+        if first_missing is None:
+            ent = (selections or {}).get(p, {})
+            sp = str(ent.get("subtitle") or "").strip()
+            has_m = (ent.get("mode") == "ترجمة يدوية" and bool(sp) and Path(sp).is_file())
+            has_ar = False
+            if not has_m:
+                try:
+                    has_ar = _wizard_arabic_track(p) is not None
+                except Exception:
+                    has_ar = False
+            if not has_m and not has_ar:
+                first_missing = p
+    val = first_missing or (choices_dd[0][1] if choices_dd else None)
+    return gr.update(choices=choices_dd, value=val)
+
+
+def _apply_pasted_arabic_subtitle(raw_text: str, target_path: Optional[str], items: Any, selections: Any, disable_api: bool = True):
+    """Convert raw pasted .ass or .srt subtitle text (even inside a markdown code block) into a file and attach it."""
+    updated = dict(selections or {})
+    txt = (raw_text or "").strip()
+    if not txt:
+        miss, en_f, pr, al = _prepare_ai_handoff(items, updated, disable_api)
+        return updated, gr.update(visible=bool(miss or True)), "⚠️ الصق نص الترجمة الأول.\n\n" + al, pr, en_f, raw_text
+
+    # Unwrap markdown code fences (```ass ... ``` / ```srt ... ```) if pasted straight from Gemini/Claude
+    m_fence = re.search(r"```(?:ass|ssa|srt|plaintext|text)?\s*\n(.*?)```", txt, flags=re.S | re.I)
+    if m_fence:
+        txt = m_fence.group(1).strip()
+
+    is_ass = bool(re.search(r"(?im)^(?:\[Script Info\]|\[Events\]|Dialogue:)", txt))
+    ext = ".ass" if is_ass else ".srt"
+
+    target_item = None
+    if target_path:
+        for it in (items or []):
+            if it.get("path") == target_path:
+                target_item = it
+                break
+    if target_item is None and items:
+        for it in items:
+            ent = updated.get(it["path"], {})
+            sp = str(ent.get("subtitle") or "").strip()
+            if not (ent.get("mode") == "ترجمة يدوية" and sp and Path(sp).is_file()):
+                target_item = it
+                break
+        if target_item is None:
+            target_item = items[0]
+
+    if target_item is None:
+        return updated, gr.skip(), "⚠️ مفيش حلقة محددة لربط الترجمة بيها.", gr.skip(), gr.skip(), raw_text
+
+    paste_dir = RAW_CACHE_ROOT / "_ai_ar_pastes"
+    paste_dir.mkdir(parents=True, exist_ok=True)
+    ep_lbl = str(target_item.get("ep_label") or "EP").strip()
+    h = hashlib.sha256(target_item["path"].encode()).hexdigest()[:10]
+    out_file = paste_dir / f"{ep_lbl}_{h}{ext}"
+    out_file.write_text(txt, encoding="utf-8")
+
+    if not parse_source_subtitles(str(out_file)):
+        miss, en_f, pr, al = _prepare_ai_handoff(items, updated, disable_api)
+        err = "❌ النص الملصوق مش بصيغة `.srt` أو `.ass` صالحة (تأكد إنه فيه التوقيتات والسطور كاملة من غير قص)."
+        return updated, gr.update(visible=True), err + ("\n\n" + al if al else ""), pr, en_f, raw_text
+
+    updated = _wizard_choice("ترجمة يدوية", str(out_file), updated, target_item)[0]
+    updated[target_item["path"]].pop("source_kind", None)
+
+    miss, en_f, pr, al = _prepare_ai_handoff(items, updated, disable_api)
+    msg_ok = f"✅ **تم اعتماد النص الملصوق وربطه بـ {ep_lbl}!**"
+    if al:
+        msg_final = msg_ok + "\n\n" + al
+    else:
+        msg_final = msg_ok + "\n\n🎉 **كل الحلقات جاهزة الآن!** اضغط **«ابدأ الترجمة والحرق والرفع»** بالأسفل."
+    return updated, gr.update(visible=bool(miss)), msg_final, pr, en_f, ""
+
+
+def _save_external_glossary_notes(
+    raw_text: str,
+    items: Any,
+    selections: Any,
+    anime_typed: str,
+    series_pick_val: str,
+    disable_api: bool = True,
+):
+    """Parse external character/term lines (e.g. 'Maomao => ماوماو (مؤنث)') and persist to the series glossary + Cloudflare."""
+    txt = (raw_text or "").strip()
+    if not txt:
+        return "⚠️ الصق قائمة الأسماء والمصطلحات الأول.", gr.skip(), ""
+
+    s_name = _resolve_series_name(series_pick_val, anime_typed)
+    if not s_name and items:
+        s_name = str(items[0].get("series") or "").strip()
+    if not s_name:
+        return "⚠️ اسم الأنمي غير محدد لحفظ القاموس.", gr.skip(), raw_text
+
+    slug = _glossary_slug(s_name)
+    gp = _glossary_dir() / f"{slug}.json"
+    merged: Dict[str, Any] = {
+        "series": s_name,
+        "names": {},
+        "transliterate": {},
+        "translate": {},
+        "keep_honorifics": True,
+    }
+    if gp.is_file():
+        try:
+            loaded = json.loads(gp.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                merged.update(loaded)
+        except Exception:
+            pass
+    else:
+        try:
+            import vault_cli
+            remote_g = vault_cli.pull_glossary(slug)
+            if isinstance(remote_g, dict):
+                merged.update(remote_g)
+        except Exception:
+            pass
+
+    for sec in ("names", "transliterate", "translate"):
+        if not isinstance(merged.get(sec), dict):
+            merged[sec] = {}
+
+    added = 0
+    for line in txt.splitlines():
+        ln = re.sub(r"^\s*[-*•\d.)]+\s*", "", line).strip()
+        if not ln:
+            continue
+        m_kv = re.split(r"\s*(?:=>|->|←|:|=)\s*", ln, maxsplit=1)
+        if len(m_kv) != 2:
+            continue
+        src_k, rhs = m_kv[0].strip(), m_kv[1].strip()
+        if not src_k or not rhs:
+            continue
+
+        section = "names"
+        if "[نطق]" in rhs:
+            section = "transliterate"
+            rhs = rhs.replace("[نطق]", "").strip()
+        elif "[مصطلح]" in rhs:
+            section = "translate"
+            rhs = rhs.replace("[مصطلح]", "").strip()
+
+        gender = "u"
+        m_g = re.search(r"[\(\[](مؤنث|مذكر|f|m)[\)\]]\s*$", rhs, re.I)
+        if m_g:
+            g_tok = m_g.group(1).lower()
+            gender = "f" if g_tok in ("مؤنث", "f") else "m"
+            rhs = rhs[: m_g.start()].strip()
+        if not rhs:
+            continue
+
+        if section == "names":
+            merged["names"][src_k] = {"ar": rhs, "gender": gender}
+        else:
+            merged[section][src_k] = rhs
+        added += 1
+
+    if not added:
+        return "⚠️ ما عرفتش أقرأ أسماء بصيغة `Name => الاسم` من النص الملصوق.", gr.skip(), raw_text
+
+    save_series_glossary(s_name, merged)
+    pr_upd = gr.skip()
+    if items and bool(disable_api):
+        _miss, _en, pr_new, _al = _prepare_ai_handoff(items, selections, True)
+        if pr_new:
+            pr_upd = pr_new
+    return f"✅ تم تثبيت وحفظ **+{added}** اسم/مصطلح لـ «{s_name}» على البود + Cloudflare (وتحدّث البرومبت تلقائياً!).", pr_upd, ""
+
+
 def _delete_batch_subs(items, choices):
     """After the batch is burned: delete only this batch's subtitle files (the extracted miraianime files and our copies)."""
     roots = [RAW_CACHE_ROOT.resolve()]
@@ -4046,6 +4226,14 @@ def _build_clear_flow(cfg, demo=None):
             ai_prompt_box = gr.Textbox(label="📋 برومبت جاهز للنسخ (الصقه في Gemini / ChatGPT مع ملف الإنجليزي)", lines=8, interactive=True, **_copy_kw)
             ai_en_files = gr.Files(label="📥 1) حمّل ملف/ملفات الترجمة الإنجليزية من هنا", interactive=False)
             ai_ar_bulk_upload = gr.Files(label="📤 2) ارفع هنا ملف/ملفات الترجمة العربية المترجمة (.srt / .ass) — هتتربط بالحلقات تلقائياً", file_types=[".srt", ".ass"], elem_classes=["ippo-drop", "ippo-drop-sub"])
+            with gr.Accordion("📋 أو الصق نص الترجمة العربية هنا مباشرة (لو الذكاء الاصطناعي رده جوه Code Block)", open=False):
+                ai_ar_paste_target = gr.Dropdown(choices=[], value=None, label="الحلقة المستهدفة للنص الملصوق", interactive=True)
+                ai_ar_paste_text = gr.Textbox(label="الصق نص الترجمة (.ass أو .srt كامل)", lines=5, placeholder="[Script Info] ...\nأو\n1\n00:00:01,000 --> 00:00:03,000\nمرحباً")
+                ai_ar_paste_btn = gr.Button("📥 اعتمد النص الملصوق للحلقة", variant="secondary")
+            with gr.Accordion("📚 تثبيت أسماء الشخصيات والمصطلحات للأنمي (لحفظها للحلقات الجاية)", open=False):
+                ai_glossary_paste = gr.Textbox(label="الصق قائمة الأسماء الجديدة هنا (كل سطر: English => العربي)", lines=4, placeholder="Maomao => ماوماو (مؤنث)\nJinshi => جينشي (مذكر)\nRear Palace => القصر الخلفي [مصطلح]")
+                ai_glossary_save_btn = gr.Button("💾 احفظ وثبّت الأسماء للأنمي (على البود + Cloudflare)", size="sm")
+                ai_glossary_status = gr.Markdown("")
         @gr.render(inputs=[manifest, choices])
         def render_rows(items, selections):
             for item in items or []:
@@ -4418,22 +4606,22 @@ def _build_clear_flow(cfg, demo=None):
             except Exception:
                 pass
         grp_u, al_u, pr_u, en_u = _refresh_ai_handoff_ui(items, updated, disable_api)
-        return updated, note, gr.update(interactive=True), dd_upd, grp_u, al_u, pr_u, en_u
+        return updated, note, gr.update(interactive=True), dd_upd, grp_u, al_u, pr_u, en_u, _handoff_target_dd(items, updated)
     next_button.click(next_step_batch,[manifest],[source_group,subtitle_group,start,mirai_note]).then(
         mirai_step,
         [manifest, choices, disable_api_handoff],
-        [choices, mirai_note, start, mirai_season_dd, ai_handoff_group, ai_handoff_alert, ai_prompt_box, ai_en_files],
+        [choices, mirai_note, start, mirai_season_dd, ai_handoff_group, ai_handoff_alert, ai_prompt_box, ai_en_files, ai_ar_paste_target],
     )
     def _mirai_override_season(slug_val, items, selections, disable_api):
         if not slug_val or not items:
-            return selections, gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip()
+            return selections, gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip()
         updated, note = _mirai_prefetch(items, selections, forced_slug=str(slug_val))
         grp_u, al_u, pr_u, en_u = _refresh_ai_handoff_ui(items, updated, disable_api)
-        return updated, note, grp_u, al_u, pr_u, en_u
+        return updated, note, grp_u, al_u, pr_u, en_u, _handoff_target_dd(items, updated)
     mirai_season_dd.change(
         _mirai_override_season,
         [mirai_season_dd, manifest, choices, disable_api_handoff],
-        [choices, mirai_note, ai_handoff_group, ai_handoff_alert, ai_prompt_box, ai_en_files],
+        [choices, mirai_note, ai_handoff_group, ai_handoff_alert, ai_prompt_box, ai_en_files, ai_ar_paste_target],
     )
     ai_ar_bulk_upload.upload(
         _apply_bulk_arabic_uploads,
@@ -4445,6 +4633,20 @@ def _build_clear_flow(cfg, demo=None):
         _refresh_ai_handoff_ui,
         [manifest, choices, disable_api_handoff],
         [ai_handoff_group, ai_handoff_alert, ai_prompt_box, ai_en_files],
+        queue=False,
+    )
+    choices.change(_handoff_target_dd, [manifest, choices], [ai_ar_paste_target], queue=False)
+    manifest.change(_handoff_target_dd, [manifest, choices], [ai_ar_paste_target], queue=False)
+    ai_ar_paste_btn.click(
+        _apply_pasted_arabic_subtitle,
+        [ai_ar_paste_text, ai_ar_paste_target, manifest, choices, disable_api_handoff],
+        [choices, ai_handoff_group, ai_handoff_alert, ai_prompt_box, ai_en_files, ai_ar_paste_text],
+        queue=False,
+    )
+    ai_glossary_save_btn.click(
+        _save_external_glossary_notes,
+        [ai_glossary_paste, manifest, choices, series, series_picker, disable_api_handoff],
+        [ai_glossary_status, ai_prompt_box, ai_glossary_paste],
         queue=False,
     )
     def _on_disable_api_toggle(val, items, selections):
