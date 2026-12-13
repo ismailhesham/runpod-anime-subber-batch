@@ -1854,6 +1854,9 @@ def step_batch_process(
             translations_m = {e.index: getattr(e, "plain_text", "") for e in entries_m}
             vw_m, vh_m, _, _ = probe_video_info(str(vid_m))
             ep_ass_m = ass_root / f"{branded_stem(f'{series_dot}.{ep_label_m}', quality_token(vh_m))}.ass"
+            _vid_choice_m = (subtitle_choices or {}).get(str(vid_m.resolve()), {})
+            _is_mirai_m = _vid_choice_m.get("source_kind") == "mirai"
+            _is_emb_ar_m = str(vid_m.resolve()) in arabic_ready
             write_responsive_ass(
                 entries=entries_m,
                 translations=translations_m,
@@ -1865,6 +1868,7 @@ def step_batch_process(
                 wrap_mode=wrap_mode,
                 soften_exclaim=soften_exclaim,
                 preserve_wording=downloaded_manifest is not None,
+                source_ref_path=(src_m if (src_m and not _is_mirai_m and not _is_emb_ar_m) else None),
             )
             cb(f"✓ {ep_label_m}: ملف الـ ASS من الترجمة اليدوية جاهز للحرق.")
             return {"ep_label": ep_label_m, "work_dir": work_dir_m, "entries": entries_m, "ep_ass": str(ep_ass_m)}
@@ -3856,23 +3860,28 @@ def _prepare_ai_handoff(items: Any, selections: Any, disable_api: bool = True) -
         else "\n\n### تثبيت الأسماء:\n- ثبّت تهجئة كل أسماء الشخصيات والمدن والتقنيات طوال الحلقة، واكتب الأسماء الأجنبية بنطقها الصحيح بالعربية (چ لصوت j وڤ لصوت v إن لزم)."
     )
     idiom_hints = ""
+    style_examples = ""
     try:
         prof_h = ensure_style_profile()
         idioms_d = prof_h.get("avoid_literal_idioms") or {}
         if isinstance(idioms_d, dict) and idioms_d:
             sample_id = [f"- {k} ← {v}" for k, v in list(idioms_d.items())[:8]]
             idiom_hints = "\n\n### أمثلة لتجنب الترجمة الحرفية:\n" + "\n".join(sample_id)
+        ext_ex = prof_h.get("external_prompt_examples") or []
+        if isinstance(ext_ex, list) and ext_ex:
+            style_examples = "\n\n### نماذج حية من روح وصياغة المترجم (حاكِ هذا النفس):\n" + "\n".join(f"- {x}" for x in ext_ex[:12])
     except Exception:
         pass
 
     prompt_txt = (
-        f"أنت مترجم أنمي محترف (بأسلوب فريق Celestial-Dragons) للأنمي: {full_title} ({', '.join(missing_labels)}).\n"
-        f"أرفقت لك ملف الترجمة الإنجليزية ({files_str}). المطلوب:\n"
-        "1. ترجمة الحوار إلى عربية فصحى أدبية مكثفة وطبيعية تليق بالأنمي (تجنب تماماً الترجمة الحرفية الركيكة — انقل المعنى والانفعال الدرامي، واحفظ جنس المتحدث والمخاطَب بدقة).\n"
-        "2. الحفاظ التام على بنية الملف وتنسيقه (سواء .ass أو .srt) بدون حذف أو تغيير أي توقيت أو أرقام أسطر أو ترويسات [Script Info] و[V4+ Styles].\n"
-        "3. في ملفات .ass: ترجم النص المنطوق فقط بعد الفاصلة التاسعة، وحافظ على رموز التنسيق مثل \\N وأقواس {...} بدون تعديل أو كسر (ولافتات Signs ترجمها باختصار شديد).\n"
-        "4. أخرج النتيجة النهائية كملف ترجمة كامل قابل للتحميل (أو داخل Code Block واحد كامل بنفس الصيغة الأصلية وبنفس رقم الحلقة في اسم الملف)، وأضف في سطر منفصل بعده قائمة بأسماء الشخصيات الجديدة التي ظهرت لتثبيتها في الحلقات القادمة."
-        f"{glossary_block}{idiom_hints}"
+        f"أنت مترجم أنمي محترف تحاكي بدقة أسلوب وصوت فريق Celestial-Dragons للأنمي: {full_title} ({', '.join(missing_labels)}).\n"
+        f"أرفقت لك ملف الترجمة الإنجليزية ({files_str}). المطلوب ترجمة بشرية طبيعية تماماً لا تبدو كذكاء اصطناعي:\n"
+        "1. الأسلوب والنفس: عربية فصحى أدبية مكثفة وقصيرة ورشيقة (وسيط 20-30 حرفاً للسطر). ممنوع تماماً حشو الذكاء الاصطناعي (مثل: في الواقع، يبدو أنني، سأقوم بـ، لا بد أن هذا)، وممنوع الترجمة الحرفية.\n"
+        "2. انضباط علامات التعجب (!) والاستفهام (؟): ممنوع إضافة (!) من تلقاء نفسك في الجمل الخبرية أو الهادئة أو بعد (يا/آه/أوه). لا تضع (!) إلا عند الصراخ أو الصدمة الشديدة أو الحسم الحاد (~15% من الجمل فقط وممنوع !! نهائياً). نوّع أدوات الاستفهام بأسلوب عربي أصيل (أ...؟، هلّا ...؟، لمَ ...؟، ما الأمر؟) بدل تكرار (هل).\n"
+        "3. النبرة والتشكيل والألقاب: استخدم التشكيل الوظيفي الخفيف فقط عند اللزوم (أخيرًا، قليلًا، تبًا، قلتَ/أتيتِ)، واحفظ الألقاب اليابانية متصلة بشرطة (-سان، -كن، -تشان، -سينباي) والتلعثم مثل (مـ-متى).\n"
+        "4. التنسيق: اكتب الترقيم العربي القياسي طبيعياً في نهاية الجملة (. أو ! أو ؟ أو ...) وسأقوم أنا بضبط اتجاه العرض عند الحرق. حافظ على كامل بنية الملف (توقيتات .ass/.srt وترويسات و\\N وأقواس {...} دون كسر؛ وترجم Signs باختصار).\n"
+        "5. الإخراج: أخرج ملف الترجمة كاملاً للتحميل أو داخل Code Block واحد كامل دون اختصار، وأضف بعده قائمة بأسماء الشخصيات الجديدة بصيغة (English => العربي (مذكر/مؤنث)) لتثبيتها في الحلقات القادمة."
+        f"{glossary_block}{idiom_hints}{style_examples}"
     )
 
     alert_lines = [

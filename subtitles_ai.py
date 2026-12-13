@@ -1137,13 +1137,24 @@ def _fix_segment_punctuation(seg: str, lead_hint: Optional[bool], trail_hint: Op
 
 def _enforce_celestial_punctuation(
     text: str, style_name: str, source_text: str = "", wrap: bool = True, as_segments: bool = False,
-    soften: bool = True,
+    soften: bool = True, preserve_words: bool = False, keep_existing_edges: bool = False,
 ):
     """Deterministic post-processor enforcing Celestial-Dragons non-RLE libass punctuation & grammar.
     wrap=True يلف الأسطر الطويلة إلى سطرين مرئيين؛ as_segments=True يرجع قائمة المقاطع بدل نص واحد
     (لوضع التقسيم التتابعي الذي يحوّل المقاطع إلى أحداث Dialogue متتالية زمنياً)."""
     prof = ensure_style_profile()
-    t = re.sub(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", (text or "")).strip()
+    raw_in = (text or "").strip()
+    if keep_existing_edges:
+        t_clean = raw_in.replace("\n", "\\N")
+        if not re.search(r"[\u0600-\u06FF]", t_clean) or style_name == "Signs":
+            return [t_clean] if as_segments else t_clean
+        flat = re.sub(r"\s{2,}", " ", t_clean.replace("\\N", " ")).strip()
+        if wrap and "\\N" not in t_clean and len(flat) > _MAX_LINE_CHARS + 4:
+            segs_k = _split_long_arabic_line(flat)
+            return segs_k if as_segments else "\\N".join(segs_k)
+        return [t_clean] if as_segments else t_clean
+
+    t = re.sub(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", raw_in).strip()
     if style_name in ("Main", "Top", "Narrator", "Narrator - Top"):
         t = t.replace("\\N", " ").replace("\n", " ")
     else:
@@ -1151,8 +1162,9 @@ def _enforce_celestial_punctuation(
     t = re.sub(r"\s{2,}", " ", t).strip()
     t = t.replace("…", "...")
 
-    for wrong, right in (prof.get("never_copy_errors") or {}).items():
-        t = t.replace(wrong, right)
+    if not preserve_words:
+        for wrong, right in (prof.get("never_copy_errors") or {}).items():
+            t = t.replace(wrong, right)
 
     if not re.search(r"[\u0600-\u06FF]", t) or style_name == "Signs":
         return [t] if as_segments else t
@@ -1172,18 +1184,23 @@ def _enforce_celestial_punctuation(
             segs[0] = segs[0][m.end():]
             segs[-1] = segs[-1].rstrip() + "..."
 
-    # دليل الصياح من المصدر: تعجب مكرر أو كلمة ALL-CAPS — يخص المقطع الأخير فقط
+    # دليل الصياح من المصدر: تعجب مكرر أو كلمة ALL-CAPS (أو علامة تعجب في المصدر الإنجليزي)
     src_shout = bool(re.search(r"!{2,}\s*$", src)) or bool(
         re.search(r"(?:^|\s)[A-Z]{3,}(?=[!?.,\s]|$)", src)
+    ) or (
+        bool(re.search(r"[A-Za-z]", src)) and bool(re.search(r"!\s*[\"'»)\]]*$", src))
+    ) or (
+        not src and bool(re.search(r"(?:تبًا|سحقًا|اللعنة|حتمًا|محالة|توقف|إياك|النجدة|مستحيل|حاضر|هيا|احذر)", t))
     )
     any_hints = src_lead or src_trail
+    eff_soften = False if keep_existing_edges else soften
     out: List[str] = []
     last_i = len(segs) - 1
     for i, seg in enumerate(segs):
         lead_hint: Optional[bool] = (src_lead if i == 0 else False) if any_hints else None
         trail_hint: Optional[bool] = (src_trail if i == last_i else False) if any_hints else None
         out.append(_fix_segment_punctuation(
-            seg, lead_hint, trail_hint, src_shout=(src_shout and i == last_i), soften=soften
+            seg, lead_hint, trail_hint, src_shout=(src_shout and i == last_i), soften=eff_soften
         ))
     return out if as_segments else "\\N".join(out)
 
@@ -1419,6 +1436,45 @@ def _build_responsive_header(target_w: int, target_h: int, preset_cfg: Dict) -> 
     return "\n".join(lines)
 
 
+def _is_celestial_formatted_batch(entries: List[SubEntry], translations: Dict[int, str]) -> bool:
+    """Detect whether an imported Arabic subtitle file already uses Celestial logical-start punctuation."""
+    cel_hits = 0
+    std_hits = 0
+    for ev in entries:
+        if ev.keep_untranslated or ev.target_style not in ("Main", "Top", "Narrator", "Narrator - Top"):
+            continue
+        raw = str(translations.get(ev.index, ev.plain_text) or "").strip()
+        if not re.search(r"[\u0600-\u06FF]", raw):
+            continue
+        has_cel_lead = bool(re.match(r"^(?:[\.!،]|\.\.\.)\s*[\u0600-\u06FF]", raw))
+        has_std_tail = bool(re.search(r"[\u0600-\u06FF]\s*(?:[\.!،]|\.\.\.)$", raw))
+        if has_cel_lead and not has_std_tail:
+            cel_hits += 1
+        elif has_std_tail and not has_cel_lead:
+            std_hits += 1
+    return cel_hits >= 3 and cel_hits > std_hits
+
+
+def _match_source_text_by_time(entry: SubEntry, src_entries: List[SubEntry]) -> str:
+    """Find the source English subtitle line with maximum timestamp overlap (breaking ties by style & index)."""
+    best_score: Optional[Tuple[int, int, int]] = None
+    best_ov = 0
+    best_txt = ""
+    st, en = int(entry.start_ms), int(entry.end_ms)
+    for se in src_entries:
+        ov = min(en, int(se.end_ms)) - max(st, int(se.start_ms))
+        if ov < 150:
+            continue
+        style_match = 1 if se.target_style == entry.target_style else 0
+        idx_dist = -abs(int(se.index) - int(entry.index))
+        score = (ov, style_match, idx_dist)
+        if best_score is None or score > best_score:
+            best_score = score
+            best_ov = ov
+            best_txt = str(getattr(se, "plain_text", "") or "")
+    return best_txt if best_ov >= 150 else ""
+
+
 def write_responsive_ass(
     entries: List[SubEntry],
     translations: Dict[int, str],
@@ -1430,6 +1486,7 @@ def write_responsive_ass(
     wrap_mode: str = "sequential",
     soften_exclaim: bool = True,
     preserve_wording: bool = False,
+    source_ref_path: Optional[str] = None,
 ) -> str:
     prof = ensure_style_profile()
     geom = prof["responsive_geometry"]
@@ -1438,6 +1495,13 @@ def write_responsive_ass(
     be_val = max(1, round(target_h * float(preset_cfg.get("blur_edge_h_ratio", 0.001852))))
     bottom_zone_pct = float(geom.get("bottom_collision_y_pct", 60.0))
     mv_overrides = preset_cfg.get("event_margin_v_overrides_h_pct") or {}
+    keep_existing_edges = bool(preserve_wording and _is_celestial_formatted_batch(entries, translations))
+    src_ref_entries: List[SubEntry] = []
+    if source_ref_path and not keep_existing_edges and os.path.isfile(source_ref_path):
+        try:
+            src_ref_entries = parse_source_subtitles(source_ref_path)
+        except Exception:
+            src_ref_entries = []
 
     bottom_sign_intervals: List[Tuple[int, int]] = []
     for ev in entries:
@@ -1451,31 +1515,33 @@ def write_responsive_ass(
 
     for entry in entries:
         raw_final = entry.plain_text if entry.keep_untranslated else translations.get(entry.index, entry.plain_text)
-        if preserve_wording:
-            seq_segs = None
-            final_text = raw_final.replace("\n", r"\N")
+        eff_src_text = _match_source_text_by_time(entry, src_ref_entries) if src_ref_entries else ("" if preserve_wording else entry.plain_text)
+        eff_soften = False if keep_existing_edges else soften_exclaim
+        # التقسيم التتابعي (أسلوب Celestial): السطر الطويل يصبح حدثين متتاليين زمنياً؛
+        # في الوضع اليدوي الخارجي نطبق اللفّ وتنقيط libass وضبط التعجب بدون تغيير أي كلمة.
+        seq_segs: Optional[List[str]] = None
+        if (
+            wrap_mode == "sequential"
+            and not entry.keep_untranslated
+            and entry.target_style in ("Main", "Top", "Main (Blue)", "Narrator", "Narrator - Top")
+            and (entry.end_ms - entry.start_ms) >= 1700
+        ):
+            _cand = _enforce_celestial_punctuation(
+                raw_final, entry.target_style, source_text=eff_src_text, as_segments=True,
+                soften=eff_soften,
+                preserve_words=preserve_wording, keep_existing_edges=keep_existing_edges,
+            )
+            if len(_cand) >= 2:
+                seq_segs = _cand
+        if seq_segs is None:
+            final_text = _enforce_celestial_punctuation(
+                raw_final, entry.target_style, source_text=eff_src_text,
+                wrap=(wrap_mode == "stacked"),
+                soften=eff_soften,
+                preserve_words=preserve_wording, keep_existing_edges=keep_existing_edges,
+            )
         else:
-            # التقسيم التتابعي (أسلوب Celestial): السطر الطويل يصبح حدثين متتاليين زمنياً بدل سطر مكدس
-            seq_segs: Optional[List[str]] = None
-            if (
-                wrap_mode == "sequential"
-                and not entry.keep_untranslated
-                and entry.target_style in ("Main", "Top", "Main (Blue)", "Narrator", "Narrator - Top")
-                and (entry.end_ms - entry.start_ms) >= 1700
-            ):
-                _cand = _enforce_celestial_punctuation(
-                    raw_final, entry.target_style, source_text=entry.plain_text, as_segments=True,
-                    soften=soften_exclaim,
-                )
-                if len(_cand) >= 2:
-                    seq_segs = _cand
-            if seq_segs is None:
-                final_text = _enforce_celestial_punctuation(
-                    raw_final, entry.target_style, source_text=entry.plain_text,
-                    wrap=(wrap_mode == "stacked"), soften=soften_exclaim,
-                )
-            else:
-                final_text = ""
+            final_text = ""
 
         eff_style = entry.target_style
         inline_an8 = ""
