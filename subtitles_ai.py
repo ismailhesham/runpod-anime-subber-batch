@@ -762,7 +762,13 @@ def _call_llm_json(
         raise ValueError("يرجى إدخال مفتاح API Key في خانة الإعدادات أولاً.")
 
     if "gemini" in prov:
-        candidates = [model_name.strip() or "gemini-3.8-flash", "gemini-2.5-flash"]
+        m_in = model_name.strip()
+        candidates = []
+        if m_in and "deepseek" not in m_in.lower():
+            candidates.append(m_in)
+        for gm in ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"):
+            if gm not in candidates:
+                candidates.append(gm)
     elif "deepseek" in prov or "deepseek" in (base_url or "").lower() or "deepseek" in (model_name or "").lower():
         primary = model_name.strip() or "deepseek-flash"
         candidates = []

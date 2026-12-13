@@ -480,6 +480,7 @@ def load_settings() -> Dict:
         "batch_size": BATCH_SIZE,
         "extra_720p": True,
         "extra_480p": True,
+        "disable_api_handoff": True,
         "codec": "h264_nvenc",
         "preset": "p5",
         "x265_preset": "slow",
@@ -911,6 +912,18 @@ def save_extra_qualities_pref(q720: bool, q480: bool) -> None:
             cur = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         cur["extra_720p"] = bool(q720)
         cur["extra_480p"] = bool(q480)
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def save_disable_api_pref(val: bool) -> None:
+    try:
+        cur: Dict[str, Any] = {}
+        if SETTINGS_FILE.is_file():
+            cur = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        cur["disable_api_handoff"] = bool(val)
         SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
         SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
@@ -3694,14 +3707,266 @@ def _mirai_prefetch(items, choices, forced_slug: str = ""):
         found.append(f"EP{ep} ← {res.get('title', '')} | `{res.get('matched_file', src.name)}` ({ar_cnt} سطر عربي ✓)")
     lines = []
     if found:
-        lines.append("✓ ترجمة جاهزة من miraianime:\n- " + "\n- ".join(found) + "\n\nهتتحرق بستايلنا من غير DeepSeek (ولو لقيت الموسم مش مطابق غيّره من القائمة تحت أو اضغط تجاهل miraianime).")
+        lines.append("✓ ترجمة جاهزة من miraianime:\n- " + "\n- ".join(found) + "\n\nهتتحرق بستايلنا من غير أي API (ولو لقيت الموسم مش مطابق غيّره من القائمة تحت أو اضغط تجاهل miraianime).")
     if missing:
-        lines.append("⚠️ مفيش ترجمة جاهزة لـ " + "، ".join(missing) + ". هتترجم بـ DeepSeek إلا لو غيّرت الاختيار.")
+        lines.append("⚠️ مفيش ترجمة جاهزة لـ " + "، ".join(missing) + ". تم تجهيز ملف الإنجليزي والبرومبت بالأسفل لتترجمه عند الذكاء الاصطناعي وترفعه للحرق.")
     if notes:
         lines.extend(notes[-3:])
     if not found and not missing:
         lines.append("مفيش حاجة اتبحث عنها.")
     return updated, "\n\n".join(lines)
+
+
+def _wizard_english_track(path: str):
+    """Pick the best supported non-Arabic subtitle track (preferring full English dialogue)."""
+    try:
+        tracks = [
+            t for t in _wizard_subtitle_tracks(path)
+            if t.get("supported")
+            and str(t.get("tags", {}).get("language", "")).strip().lower() not in {"ar", "ara", "arabic"}
+        ]
+    except Exception:
+        return None
+    if not tracks:
+        return None
+
+    def _score(t: Dict[str, Any]):
+        tags = t.get("tags", {}) or {}
+        flags = t.get("disposition", {}) or {}
+        lang = str(tags.get("language", "")).strip().lower()
+        title = str(tags.get("title", "")).strip().lower()
+        is_en = lang in {"en", "eng", "english"}
+        not_signs = ("sign" not in title) and ("song" not in title) and ("karaoke" not in title)
+        not_forced = not bool(flags.get("forced"))
+        is_def = bool(flags.get("default"))
+        return (is_en, not_forced, not_signs, is_def)
+
+    return max(tracks, key=_score)
+
+
+def _load_glossary_hint_lines(series_name: str, limit: int = 45) -> List[str]:
+    slug = _glossary_slug(series_name or "")
+    gp = _glossary_dir() / f"{slug}.json"
+    data: Optional[Dict[str, Any]] = None
+    if gp.is_file():
+        try:
+            data = json.loads(gp.read_text(encoding="utf-8"))
+        except Exception:
+            data = None
+    if not data and (series_name or "").strip():
+        try:
+            import vault_cli
+            remote_g = vault_cli.pull_glossary(slug)
+            if isinstance(remote_g, dict) and any(remote_g.get(s) for s in ("names", "transliterate", "translate")):
+                data = remote_g
+        except Exception:
+            pass
+    if not isinstance(data, dict):
+        return []
+
+    out: List[str] = []
+    names = data.get("names") or data.get("characters") or {}
+    if isinstance(names, dict):
+        for k, v in names.items():
+            ks = str(k).strip()
+            if not ks:
+                continue
+            if isinstance(v, dict):
+                ar = str(v.get("ar", "")).strip()
+                gd = str(v.get("gender", "")).strip().lower()
+                g_lbl = " (مذكر)" if gd == "m" else (" (مؤنث)" if gd == "f" else "")
+                if ar:
+                    out.append(f"- {ks} => {ar}{g_lbl}")
+            elif str(v).strip():
+                out.append(f"- {ks} => {str(v).strip()}")
+            if len(out) >= limit:
+                return out
+
+    for sec_key, sec_lbl in (("transliterate", "نطق"), ("translate", "مصطلح"), ("terms", "")):
+        sec = data.get(sec_key) or {}
+        if not isinstance(sec, dict):
+            continue
+        for k, v in sec.items():
+            ks, vs = str(k).strip(), str(v).strip()
+            if ks and vs:
+                tag = f" [{sec_lbl}]" if sec_lbl else ""
+                out.append(f"- {ks} => {vs}{tag}")
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _prepare_ai_handoff(items: Any, selections: Any, disable_api: bool = True) -> Tuple[List[str], List[str], str, str]:
+    """Check which episodes still lack Arabic subtitles, export their English source files,
+    and build a ready-to-copy translation prompt for external AI (e.g. Gemini Pro / ChatGPT)."""
+    missing_labels: List[str] = []
+    no_track_labels: List[str] = []
+    en_files: List[str] = []
+    export_root = RAW_CACHE_ROOT / "_ai_en_exports"
+    export_root.mkdir(parents=True, exist_ok=True)
+
+    series_display = ""
+    season_display = ""
+    for item in items or []:
+        if not series_display:
+            series_display = str(item.get("series") or "").strip()
+        if not season_display:
+            season_display = str(item.get("season_label") or "").strip()
+        entry = (selections or {}).get(item["path"], {})
+        sub_p = str(entry.get("subtitle") or "").strip()
+        has_manual = (entry.get("mode") == "ترجمة يدوية" and bool(sub_p) and Path(sub_p).is_file())
+        if has_manual:
+            continue
+        try:
+            if _wizard_arabic_track(item["path"]) is not None:
+                continue
+        except Exception:
+            pass
+
+        ep_lbl = str(item.get("ep_label") or "").strip()
+        if not ep_lbl:
+            epn = extract_episode_number(item.get("name", ""))
+            ep_lbl = f"EP{int(epn)}" if epn is not None else Path(item.get("name", "episode")).stem
+        missing_labels.append(ep_lbl)
+
+        trk = _wizard_english_track(item["path"])
+        if trk is not None:
+            try:
+                raw_exp = Path(_wizard_export_track(item["path"], trk))
+                s_core = dotted_core(_build_naming_series(series_display, season_display)) or "Anime"
+                clean_name = f"{s_core}.{ep_lbl}.en{raw_exp.suffix.lower()}"
+                dest = export_root / clean_name
+                shutil.copy2(raw_exp, dest)
+                en_files.append(str(dest))
+            except Exception:
+                no_track_labels.append(ep_lbl)
+        else:
+            no_track_labels.append(ep_lbl)
+
+    if not missing_labels:
+        return [], [], "", ""
+
+    full_title = _build_naming_series(series_display or "Anime", season_display)
+    files_str = "، ".join(Path(p).name for p in en_files) if en_files else "ملف الترجمة المرفق"
+    glossary_lines = _load_glossary_hint_lines(series_display)
+    glossary_block = (
+        "\n\n### قاموس تثبيت الأسماء والمصطلحات (التزم بهذه الكتابة والجنس بدقة دون تغيير):\n"
+        + "\n".join(glossary_lines)
+        if glossary_lines
+        else "\n\n### تثبيت الأسماء:\n- ثبّت تهجئة كل أسماء الشخصيات والمدن والتقنيات طوال الحلقة، واكتب الأسماء الأجنبية بنطقها الصحيح بالعربية (چ لصوت j وڤ لصوت v إن لزم)."
+    )
+    idiom_hints = ""
+    try:
+        prof_h = ensure_style_profile()
+        idioms_d = prof_h.get("avoid_literal_idioms") or {}
+        if isinstance(idioms_d, dict) and idioms_d:
+            sample_id = [f"- {k} ← {v}" for k, v in list(idioms_d.items())[:8]]
+            idiom_hints = "\n\n### أمثلة لتجنب الترجمة الحرفية:\n" + "\n".join(sample_id)
+    except Exception:
+        pass
+
+    prompt_txt = (
+        f"أنت مترجم أنمي محترف (بأسلوب فريق Celestial-Dragons) للأنمي: {full_title} ({', '.join(missing_labels)}).\n"
+        f"أرفقت لك ملف الترجمة الإنجليزية ({files_str}). المطلوب:\n"
+        "1. ترجمة الحوار إلى عربية فصحى أدبية مكثفة وطبيعية تليق بالأنمي (تجنب تماماً الترجمة الحرفية الركيكة — انقل المعنى والانفعال الدرامي، واحفظ جنس المتحدث والمخاطَب بدقة).\n"
+        "2. الحفاظ التام على بنية الملف وتنسيقه (سواء .ass أو .srt) بدون حذف أو تغيير أي توقيت أو أرقام أسطر أو ترويسات [Script Info] و[V4+ Styles].\n"
+        "3. في ملفات .ass: ترجم النص المنطوق فقط بعد الفاصلة التاسعة، وحافظ على رموز التنسيق مثل \\N وأقواس {...} بدون تعديل أو كسر (ولافتات Signs ترجمها باختصار شديد).\n"
+        "4. أخرج النتيجة النهائية كملف ترجمة كامل قابل للتحميل (أو داخل Code Block واحد كامل بنفس الصيغة الأصلية وبنفس رقم الحلقة في اسم الملف)، وأضف في سطر منفصل بعده قائمة بأسماء الشخصيات الجديدة التي ظهرت لتثبيتها في الحلقات القادمة."
+        f"{glossary_block}{idiom_hints}"
+    )
+
+    alert_lines = [
+        f"🛑 **لم يتم العثور على ترجمة عربية جاهزة للحلقات:** `{'` ، `'.join(missing_labels)}`",
+    ]
+    if en_files:
+        alert_lines.append("1️⃣ حمّل ملف الترجمة الإنجليزية من الصندوق تحت ← 2️⃣ انسخ البرومبت المجهز وضعه مع الملف في **Gemini / ChatGPT** ← 3️⃣ ارفع الملف العربي المترجم هنا للحرق مباشرة (بدون استخدام أي API).")
+    if no_track_labels:
+        alert_lines.append(f"⚠️ الحلقات ({', '.join(no_track_labels)}) مفيش جواها مسار ترجمة نصي — لو عندك ملف ترجمة خارجي ارفعه مباشرة تحت.")
+    return missing_labels, en_files, prompt_txt, "\n\n".join(alert_lines)
+
+
+def _apply_bulk_arabic_uploads(uploaded_files: Any, items: Any, selections: Any, disable_api: bool = True):
+    """Match one or more externally translated (.srt/.ass) files to missing episodes in Step 2."""
+    updated = dict(selections or {})
+    file_list = []
+    for f in (uploaded_files or []):
+        fp = str(f.name if hasattr(f, "name") else f).strip()
+        if fp and Path(fp).is_file():
+            file_list.append(Path(fp))
+    if not file_list or not items:
+        miss, en_f, pr, al = _prepare_ai_handoff(items, updated, disable_api)
+        return updated, gr.update(visible=bool(miss)), al, pr, en_f, None
+
+    missing_items = []
+    for it in items:
+        ent = updated.get(it["path"], {})
+        sp = str(ent.get("subtitle") or "").strip()
+        has_m = (ent.get("mode") == "ترجمة يدوية" and bool(sp) and Path(sp).is_file())
+        has_ar = False
+        if not has_m:
+            try:
+                has_ar = _wizard_arabic_track(it["path"]) is not None
+            except Exception:
+                has_ar = False
+        if not has_m and not has_ar:
+            missing_items.append(it)
+
+    linked: List[str] = []
+    errors: List[str] = []
+
+    def _item_ep(it_d: Dict[str, Any]) -> Optional[int]:
+        n = extract_episode_number(it_d.get("name", ""))
+        if n is None:
+            m = re.search(r"EP\s*0*(\d+)", str(it_d.get("ep_label") or ""), re.I)
+            if m:
+                n = int(m.group(1))
+        return int(n) if n is not None else None
+
+    for fp in file_list:
+        if fp.suffix.lower() not in (".srt", ".ass") or not parse_source_subtitles(str(fp)):
+            errors.append(f"`{fp.name}`: ملف ترجمة غير صالح أو فاضي")
+            continue
+        target_item = None
+        if len(file_list) == 1 and len(missing_items) == 1:
+            target_item = missing_items[0]
+        elif len(file_list) == 1 and len(items) == 1:
+            target_item = items[0]
+        else:
+            f_ep = extract_episode_number(fp.name)
+            if f_ep is None:
+                m_d = re.search(r"(?:^|[^0-9])0*(\d{1,4})(?:[^0-9]|$)", fp.stem)
+                if m_d:
+                    f_ep = int(m_d.group(1))
+            if f_ep is not None:
+                for cand in (missing_items or items):
+                    if _item_ep(cand) == int(f_ep):
+                        target_item = cand
+                        break
+                if target_item is None and missing_items:
+                    for cand in items:
+                        if _item_ep(cand) == int(f_ep):
+                            target_item = cand
+                            break
+        if target_item is None:
+            errors.append(f"`{fp.name}`: ما عرفتش أطابقه برقم حلقة — ارفعه في خانة الحلقة نفسها تحت")
+            continue
+        updated = _wizard_choice("ترجمة يدوية", str(fp), updated, target_item)[0]
+        updated[target_item["path"]].pop("source_kind", None)
+        lbl = target_item.get("ep_label") or target_item.get("name")
+        linked.append(f"{lbl} ← `{fp.name}`")
+
+    miss, en_f, pr, al = _prepare_ai_handoff(items, updated, disable_api)
+    msg_parts = []
+    if linked:
+        msg_parts.append("✅ **تم ربط ملفات الترجمة العربية المترجمة:** " + " | ".join(linked))
+    if errors:
+        msg_parts.append("⚠️ " + " | ".join(errors))
+    if al:
+        msg_parts.append(al)
+    elif linked and not miss:
+        msg_parts.append("🎉 **كل الحلقات جاهزة الآن!** اضغط **«ابدأ الترجمة والحرق والرفع»** بالأسفل.")
+    show_box = bool(miss or errors)
+    return updated, gr.update(visible=show_box), "\n\n".join(msg_parts), pr, en_f, None
 
 
 def _delete_batch_subs(items, choices):
@@ -3773,7 +4038,14 @@ def _build_clear_flow(cfg, demo=None):
         mirai_note = gr.Markdown("")
         with gr.Row():
             mirai_season_dd = gr.Dropdown(choices=[], value=None, label="🎯 لو ميرياي اختار موسم تاني، اختار الموسم الصح من هنا فوراً", interactive=True, visible=False)
-            ignore_mirai_btn = gr.Button("🔄 تجاهل miraianime والترجمة من الفيديو بـ DeepSeek (لضمان مطابقة التوقيت)", size="sm")
+            ignore_mirai_btn = gr.Button("🔄 تجاهل miraianime (استخدام ترجمة خارجية / AI من ملف الفيديو)", size="sm")
+        _tb_sig = inspect.signature(gr.Textbox.__init__).parameters
+        _copy_kw = {"show_copy_button": True} if "show_copy_button" in _tb_sig else ({"buttons": ["copy"]} if "buttons" in _tb_sig else {})
+        with gr.Group(visible=False) as ai_handoff_group:
+            ai_handoff_alert = gr.Markdown("")
+            ai_prompt_box = gr.Textbox(label="📋 برومبت جاهز للنسخ (الصقه في Gemini / ChatGPT مع ملف الإنجليزي)", lines=8, interactive=True, **_copy_kw)
+            ai_en_files = gr.Files(label="📥 1) حمّل ملف/ملفات الترجمة الإنجليزية من هنا", interactive=False)
+            ai_ar_bulk_upload = gr.Files(label="📤 2) ارفع هنا ملف/ملفات الترجمة العربية المترجمة (.srt / .ass) — هتتربط بالحلقات تلقائياً", file_types=[".srt", ".ass"], elem_classes=["ippo-drop", "ippo-drop-sub"])
         @gr.render(inputs=[manifest, choices])
         def render_rows(items, selections):
             for item in items or []:
@@ -3837,10 +4109,28 @@ def _build_clear_flow(cfg, demo=None):
                         event(save_choice, [mode, upload, choices], [choices], concurrency_id="subtitle-choices", concurrency_limit=1)
         gr.Markdown("الملف المحروق هو الناتج النهائي: تشفير واحد بحجم تلقائي قريب من الأصل، من غير مرحلة ضغط تانية.")
         with gr.Accordion("إعدادات الترجمة والحرق والضغط", open=False):
+            disable_api_handoff = gr.Checkbox(value=bool(cfg.get("disable_api_handoff", True)), label="🛑 وقف استخدام الـ API التلقائي (لو ملقاش ترجمة جاهزة يعرفني ويديني برومبت + ملف الإنجليزي ويستنى)")
             provider = gr.Dropdown(["DeepSeek API (موصى به)", "Gemini API", "OpenAI-Compatible / Local"], value=cfg["provider"], label="محرك الترجمة")
             key = gr.Textbox(value=cfg["api_key"], label="API Key", type="password")
             model = gr.Textbox(value=cfg["llm_model"], label="الموديل")
             base = gr.Textbox(value=cfg["base_url"], label="Base URL")
+            def _on_provider_change(prov_v, cur_m, cur_b):
+                pv = (prov_v or "").lower()
+                cm = (cur_m or "").strip()
+                cb = (cur_b or "").strip()
+                if "gemini" in pv:
+                    new_m = "gemini-4-hydrogen" if (not cm or "deepseek" in cm.lower()) else gr.skip()
+                    new_b = "" if ("deepseek.com" in cb.lower() or "localhost" in cb.lower()) else gr.skip()
+                    return new_m, new_b
+                if "deepseek" in pv:
+                    new_m = "deepseek-flash" if (not cm or "gemini" in cm.lower()) else gr.skip()
+                    new_b = "https://api.deepseek.com" if (not cb or "localhost" in cb.lower()) else gr.skip()
+                    return new_m, new_b
+                return (
+                    ("qwen2.5:14b" if (not cm or "deepseek" in cm.lower() or "gemini" in cm.lower()) else gr.skip()),
+                    ("http://localhost:11434/v1" if (not cb or "deepseek.com" in cb.lower()) else gr.skip()),
+                )
+            provider.change(_on_provider_change, [provider, model, base], [model, base], queue=False)
             codec = gr.State("h264_nvenc")  # الكوديك ثابت: H.264 بكرت الشاشة
             cq = gr.State(23)  # CQ للجودات الإضافية (720p/480p) بس
             logo_position = gr.Dropdown([("أعلى اليمين","top-right"),("أعلى الشمال","top-left"),("أسفل اليمين","bottom-right"),("أسفل الشمال","bottom-left")],value=cfg.get("logo_position","top-right"),label="مكان اللوجو")
@@ -4107,7 +4397,13 @@ def _build_clear_flow(cfg, demo=None):
         return _wizard_next(items)
     def next_step_batch(items):
         return (*_wizard_next(items), gr.update(interactive=False), "جاري البحث عن الأنمي الأصلي على miraianime واختيار الموسم...")
-    def mirai_step(items, selections):
+    def _refresh_ai_handoff_ui(items, selections, disable_api):
+        if not items or not bool(disable_api):
+            return gr.update(visible=False), "", "", []
+        miss, en_f, pr, al = _prepare_ai_handoff(items, selections, True)
+        return gr.update(visible=bool(miss)), al, pr, en_f
+
+    def mirai_step(items, selections, disable_api):
         updated, note = _mirai_prefetch(items, selections)
         dd_upd = gr.update(choices=[], value=None, visible=False)
         if items:
@@ -4121,14 +4417,45 @@ def _build_clear_flow(cfg, demo=None):
                     dd_upd = gr.update(choices=dd_choices, value=sel_slug, visible=True)
             except Exception:
                 pass
-        return updated, note, gr.update(interactive=True), dd_upd
-    next_button.click(next_step_batch,[manifest],[source_group,subtitle_group,start,mirai_note]).then(mirai_step,[manifest,choices],[choices,mirai_note,start,mirai_season_dd])
-    def _mirai_override_season(slug_val, items, selections):
+        grp_u, al_u, pr_u, en_u = _refresh_ai_handoff_ui(items, updated, disable_api)
+        return updated, note, gr.update(interactive=True), dd_upd, grp_u, al_u, pr_u, en_u
+    next_button.click(next_step_batch,[manifest],[source_group,subtitle_group,start,mirai_note]).then(
+        mirai_step,
+        [manifest, choices, disable_api_handoff],
+        [choices, mirai_note, start, mirai_season_dd, ai_handoff_group, ai_handoff_alert, ai_prompt_box, ai_en_files],
+    )
+    def _mirai_override_season(slug_val, items, selections, disable_api):
         if not slug_val or not items:
-            return selections, gr.skip()
+            return selections, gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip()
         updated, note = _mirai_prefetch(items, selections, forced_slug=str(slug_val))
-        return updated, note
-    mirai_season_dd.change(_mirai_override_season, [mirai_season_dd, manifest, choices], [choices, mirai_note])
+        grp_u, al_u, pr_u, en_u = _refresh_ai_handoff_ui(items, updated, disable_api)
+        return updated, note, grp_u, al_u, pr_u, en_u
+    mirai_season_dd.change(
+        _mirai_override_season,
+        [mirai_season_dd, manifest, choices, disable_api_handoff],
+        [choices, mirai_note, ai_handoff_group, ai_handoff_alert, ai_prompt_box, ai_en_files],
+    )
+    ai_ar_bulk_upload.upload(
+        _apply_bulk_arabic_uploads,
+        [ai_ar_bulk_upload, manifest, choices, disable_api_handoff],
+        [choices, ai_handoff_group, ai_handoff_alert, ai_prompt_box, ai_en_files, ai_ar_bulk_upload],
+        queue=False,
+    )
+    choices.change(
+        _refresh_ai_handoff_ui,
+        [manifest, choices, disable_api_handoff],
+        [ai_handoff_group, ai_handoff_alert, ai_prompt_box, ai_en_files],
+        queue=False,
+    )
+    def _on_disable_api_toggle(val, items, selections):
+        save_disable_api_pref(bool(val))
+        return _refresh_ai_handoff_ui(items, selections, bool(val))
+    disable_api_handoff.change(
+        _on_disable_api_toggle,
+        [disable_api_handoff, manifest, choices],
+        [ai_handoff_group, ai_handoff_alert, ai_prompt_box, ai_en_files],
+        queue=False,
+    )
     back.click(lambda:(gr.update(visible=True),gr.update(visible=False)),outputs=[source_group,subtitle_group])
     def invalidate():
         return [],{},gr.update(interactive=False)
@@ -4138,10 +4465,14 @@ def _build_clear_flow(cfg, demo=None):
     season_input.change(invalidate,outputs=[manifest,choices,next_button],queue=False)
     picks.change(invalidate,outputs=[manifest,choices,next_button])
     local_file.change(invalidate,outputs=[manifest,choices,next_button])
-    def run(items, selection, anime, provider_v, key_v, model_v, base_v, codec_v, cq_v, count_v, logo_v, selected_series, q720_v, q480_v, preset_v, offset_v, season_val=""):
+    def run(items, selection, anime, provider_v, key_v, model_v, base_v, codec_v, cq_v, count_v, logo_v, selected_series, q720_v, q480_v, preset_v, offset_v, season_val="", disable_api_v=True):
         anime = _resolve_series_name(selected_series, anime)
         if not items:
             raise gr.Error("حمّل الملفات الأول.")
+        if bool(disable_api_v):
+            miss_r, _, _, _ = _prepare_ai_handoff(items, selection, True)
+            if miss_r:
+                raise gr.Error(f"⛔ استخدام الـ API متوقف: الحلقات ({', '.join(miss_r)}) لسه ملهاش ترجمة عربية! حمّل ملف الإنجليزي والبرومبت من فوق، خلّي الذكاء الاصطناعي يترجمه، وارفعه هنا الأول.")
         key_v = (key_v or "").strip() or load_settings().get("api_key", "")
         source_paths = "\n".join(item["path"] for item in items)
         ext_quals = tuple(q for q, on in ((720, bool(q720_v)), (480, bool(q480_v))) if on)
@@ -4315,7 +4646,7 @@ def _build_clear_flow(cfg, demo=None):
         ):
             yield hud, log_txt, watch_txt, dl_txt, links_txt, bulk_txt, gr.skip()
         yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), box.get("state", "failed") if box.get("state") != "pending" else "failed"
-    def _ignore_mirai_all(selections):
+    def _ignore_mirai_all(selections, disable_api):
         out_sel = {}
         for k, v in (selections or {}).items():
             row = dict(v) if isinstance(v, dict) else {}
@@ -4325,14 +4656,15 @@ def _build_clear_flow(cfg, demo=None):
                 row.pop("source_kind", None)
                 row.pop("translator", None)
             out_sel[k] = row
-        return out_sel, "✓ تم إلغاء miraianime — الحلقات هتترجم من ملف الفيديو نفسه بـ DeepSeek لتطابق التوقيت."
+        msg = "✓ تم إلغاء miraianime — " + ("تم تجهيز البرومبت وملف الإنجليزي بالأسفل لتترجمه عند الذكاء الاصطناعي." if disable_api else "الحلقات هتترجم من ملف الفيديو نفسه بـ API.")
+        return out_sel, msg
 
-    ignore_mirai_btn.click(_ignore_mirai_all, [choices], [choices, mirai_note], queue=False)
+    ignore_mirai_btn.click(_ignore_mirai_all, [choices, disable_api_handoff], [choices, mirai_note], queue=False)
     extra_720p.change(save_extra_qualities_pref, [extra_720p, extra_480p], [], queue=False)
     extra_480p.change(save_extra_qualities_pref, [extra_720p, extra_480p], [], queue=False)
     concurrency.change(save_speed_prefs, [concurrency, nvenc_preset], [], queue=False)
     nvenc_preset.change(save_speed_prefs, [concurrency, nvenc_preset], [], queue=False)
-    start_event = start.click(run,[manifest,choices,series,provider,key,model,base,codec,cq,concurrency,logo_position,series_picker,extra_720p,extra_480p,nvenc_preset,sub_offset_sec,season_input],
+    start_event = start.click(run,[manifest,choices,series,provider,key,model,base,codec,cq,concurrency,logo_position,series_picker,extra_720p,extra_480p,nvenc_preset,sub_offset_sec,season_input,disable_api_handoff],
                 [progress,logs,preview,videos,ass,job,en_files,subtitle_group,processing_group,result_group])
     upload_event = start_event.then(auto_upload, upload_args, [progress, logs, watch_links_box, dl_links_box, links, animerza_bulk_box, processing_group, upload_status])
     if tgchan:
@@ -4576,16 +4908,18 @@ def _build_clear_flow(cfg, demo=None):
         tg_bt, tg_cid, zip_uf_on, zip_gf_on, zip_px_on,
         season_val="", d_meta=None,
         r2_acct="", r2_ak="", r2_sk="", r2_bkt="", r2_pub="",
+        disable_api_v=True,
     ):
+        _ap_tail = (gr.skip(),) * 7
         anime_eff = _resolve_series_name(selected_series, anime)
         try:
             resolved = _wizard_source_text(src, uploaded)
         except ValueError as exc:
             err_m = "❌ " + str(exc)
-            yield (gr.skip(),) * 17 + (err_m, gr.skip())
+            yield (gr.skip(),) * 17 + (err_m, gr.skip()) + _ap_tail
             return
         if not resolved.strip():
-            yield (gr.skip(),) * 17 + ("❌ حط رابط تورنت أو ارفع ملف .torrent الأول.", gr.skip())
+            yield (gr.skip(),) * 17 + ("❌ حط رابط تورنت أو ارفع ملف .torrent الأول.", gr.skip()) + _ap_tail
             return
 
         bsz_n = _clamp_batch_size(bsz)
@@ -4601,7 +4935,7 @@ def _build_clear_flow(cfg, demo=None):
                     gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
                     gr.update(visible=False), gr.update(visible=False), gr.update(visible=True), gr.update(visible=False),
                     "🔍 جاري فحص التورنت...", gr.update(interactive=False),
-                )
+                ) + _ap_tail
                 upd_list, auto_map, list_note = step_list_batch_files(resolved)
                 auto_picks = [val for _, val in (upd_list.get("choices") or [])]
                 if not auto_picks:
@@ -4613,7 +4947,7 @@ def _build_clear_flow(cfg, demo=None):
                         gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
                         gr.update(visible=True), gr.update(visible=False), gr.update(visible=False), gr.update(visible=False),
                         err_l, gr.update(interactive=True),
-                    )
+                    ) + _ap_tail
                     return
                 if not (anime_eff or "").strip() or not isinstance(d_meta, dict) or not d_meta:
                     _raw_ap = [re.sub(r"\s*\(\d+\s*MB\).*$", "", str(lbl)).strip() for lbl, _ in (upd_list.get("choices") or [])]
@@ -4635,7 +4969,7 @@ def _build_clear_flow(cfg, demo=None):
                 d_meta = _m_loc
 
         if not (anime_eff or "").strip():
-            yield (gr.skip(),) * 17 + ("❌ تعذر استخراج اسم الأنمي تلقائياً — اكتبه أو اختاره الأول.", gr.skip())
+            yield (gr.skip(),) * 17 + ("❌ تعذر استخراج اسم الأنمي تلقائياً — اكتبه أو اختاره الأول.", gr.skip()) + _ap_tail
             return
         if not ordered:
             # لو ملف محلي واحد من غير checkboxes
@@ -4683,7 +5017,7 @@ def _build_clear_flow(cfg, demo=None):
             None, None, None, {}, None, "", "", "", "", [], "",
             gr.update(visible=False), gr.update(visible=False), gr.update(visible=True), gr.update(visible=False),
             "🤖 الوضع الآلي شغال الآن...", gr.update(interactive=False),
-        )
+        ) + _ap_tail
 
         for b_idx, part_slice in enumerate(slices, 1):
             offset_p = (b_idx - 1) * bsz_n
@@ -4702,7 +5036,7 @@ def _build_clear_flow(cfg, demo=None):
                     gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
                     gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
                     gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
-                )
+                ) + _ap_tail
             if not b_manifest:
                 err_b = dl_err or f"❌ فشل تحميل الدفعة {b_idx}."
                 yield (
@@ -4712,7 +5046,7 @@ def _build_clear_flow(cfg, demo=None):
                     gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
                     gr.update(visible=True), gr.update(visible=False), gr.update(visible=False), gr.update(visible=False),
                     err_b, gr.update(interactive=True),
-                )
+                ) + _ap_tail
                 return
 
             _ap_log(f"🔍 الدفعة {b_idx}/{total_batches}: فحص ترجمات miraianime...")
@@ -4722,10 +5056,26 @@ def _build_clear_flow(cfg, demo=None):
                 gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
                 gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
                 gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
-            )
+            ) + _ap_tail
             b_choices, mirai_msg = _mirai_prefetch(b_manifest, {})
             if mirai_msg:
                 _ap_log(mirai_msg.replace("\n\n", " | "))
+
+            if bool(disable_api_v):
+                miss_ap, en_ap, prompt_ap, alert_ap = _prepare_ai_handoff(b_manifest, b_choices, True)
+                if miss_ap:
+                    _ap_log(f"🛑 توقف عند الدفعة {b_idx}: الحلقات ({', '.join(miss_ap)}) ملهاش ترجمة جاهزة — تم تجهيز البرومبت وملف الإنجليزي في الخطوة 2.")
+                    yield (
+                        render_progress_hud(0.0, "AUTO-PILOT · NEED SUBTITLE", f"مطلوب ترجمة يدوية لـ {', '.join(miss_ap)}", anime_eff, "انتقل إلى الخطوة 2", mode="error"),
+                        "\n".join(ap_logs[-120:]),
+                        gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                        gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                        gr.update(visible=False), gr.update(visible=True), gr.update(visible=False), gr.update(visible=False),
+                        f"🛑 وقفت الدفعة {b_idx} بدون استخدام API: الحلقات ({', '.join(miss_ap)}) ملهاش ترجمة جاهزة — حمّل ملف الإنجليزي والبرومبت في الخطوة 2 وارجع ارفعه للحرق.",
+                        gr.update(interactive=True),
+                        b_manifest, b_choices, mirai_msg, gr.update(visible=True), alert_ap, prompt_ap, en_ap,
+                    )
+                    return
 
             src_paths = "\n".join(it["path"] for it in b_manifest)
             burn_args = [
@@ -4755,7 +5105,7 @@ def _build_clear_flow(cfg, demo=None):
                     gr.skip(), gr.skip(), gr.skip(), b_job or gr.skip(), gr.skip(),
                     gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
                     gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
-                )
+                ) + _ap_tail
             _delete_batch_subs(b_manifest, b_choices)
             if not b_job or not b_job.get("files"):
                 _ap_log(f"⚠️ الدفعة {b_idx} لم تنتج ملفات — تخطي.")
@@ -4803,7 +5153,7 @@ def _build_clear_flow(cfg, demo=None):
                         _merge_bulk_lines(all_bulk + ([b_b] if b_b else [])),
                         gr.skip(), gr.skip(),
                         gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
-                    )
+                    ) + _ap_tail
                 if b_w:
                     all_watch.append(b_w)
                 if b_d:
@@ -4848,7 +5198,7 @@ def _build_clear_flow(cfg, demo=None):
                     gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
                     merged_w, merged_d, merged_r, merged_b, zip_paths, zip_links_txt,
                     gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
-                )
+                ) + _ap_tail
 
         if tgchan and ap_bot_on:
             _bt = (tg_bt or "").strip()
@@ -4872,7 +5222,7 @@ def _build_clear_flow(cfg, demo=None):
             merged_w, merged_d, merged_r, merged_b, zip_paths, zip_links_txt,
             gr.update(visible=False), gr.update(visible=False), gr.update(visible=True), gr.update(visible=True),
             "✅ الوضع الآلي خلص الموسم بالكامل!", gr.update(interactive=True),
-        )
+        ) + _ap_tail
 
     autopilot_inputs = [
         source, local_file, picks, file_map, series, series_picker, batch_size_ctrl, ap_hosts, ap_send_bot, ap_pack_zip,
@@ -4881,11 +5231,13 @@ def _build_clear_flow(cfg, demo=None):
         tg_bot_token, tg_bot_chat_id, sz_upfiles, sz_gofile, sz_pixeldrain,
         season_input, detected_meta,
         r2_account_id, r2_access_key, r2_secret_key, r2_bucket, r2_public_url,
+        disable_api_handoff,
     ]
     autopilot_outputs = [
         progress, logs, preview, videos, ass, job, en_files,
         watch_links_box, dl_links_box, links, animerza_bulk_box, season_zip_files, season_zip_links,
         source_group, subtitle_group, processing_group, result_group, status, again,
+        manifest, choices, mirai_note, ai_handoff_group, ai_handoff_alert, ai_prompt_box, ai_en_files,
     ]
     autopilot_btn.click(run_autopilot, autopilot_inputs, autopilot_outputs)
     def _batch_reset(items, job_state, pos, selected, bsz=BATCH_SIZE, keep_for_zip=False):
