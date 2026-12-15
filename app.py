@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import gradio as gr
 from ippo_theme import THEME_HEAD, THEME_CSS, HEADER_HTML
 import mirai_subs
+import cost_tracker
 
 from media_ops import (
     VIDEO_EXTENSIONS,
@@ -48,6 +49,7 @@ from media_ops import (
     BRAND_TAG,
 )
 from cloud_uploaders import (
+    r2_bucket_usage,
     upload_to_xfs_host,
     upload_to_cloudflare_r2,
     upload_to_pixeldrain,
@@ -496,6 +498,9 @@ def load_settings() -> Dict:
         "logo_position": "top-right",
         "logo_opacity": 0.47,
         "logo_scale": 0.115,
+        "gpu_hourly_rate": None,
+        "r2_monthly_budget": 10.0,
+        "pod_storage_usd_month": 0.0,
     }
     if SETTINGS_FILE.is_file():
         try:
@@ -924,6 +929,23 @@ def save_disable_api_pref(val: bool) -> None:
         if SETTINGS_FILE.is_file():
             cur = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         cur["disable_api_handoff"] = bool(val)
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def save_cost_prefs(gpu_rate: Any, r2_budget: Any, pod_storage: Any) -> None:
+    try:
+        cur: Dict[str, Any] = {}
+        if SETTINGS_FILE.is_file():
+            cur = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        if gpu_rate is not None and str(gpu_rate).strip() != "":
+            cur["gpu_hourly_rate"] = max(0.0, float(gpu_rate))
+        if r2_budget is not None and str(r2_budget).strip() != "":
+            cur["r2_monthly_budget"] = max(0.0, float(r2_budget))
+        if pod_storage is not None and str(pod_storage).strip() != "":
+            cur["pod_storage_usd_month"] = max(0.0, float(pod_storage))
         SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
         SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
@@ -2775,6 +2797,7 @@ def step2_approve_and_upload(
     u_conc = max(1, min(10, int(upload_concurrency or 5)))
     success_uploads = 0
     failed_uploads = 0
+    upload_t0 = time.monotonic()
 
     try:
         total_items = len(ordered_items)
@@ -2945,6 +2968,32 @@ def step2_approve_and_upload(
             _set_state("ok")
         elif failed_uploads > 0:
             _set_state("failed")
+        try:
+            _r2_up_bytes = 0
+            for _it_u in ordered_items:
+                _hr = host_results.get(_it_u["idx"], {}).get("Cloudflare R2", {})
+                if isinstance(_hr, dict) and (_hr.get("embed_url") or _hr.get("download_url")) and not _hr.get("error"):
+                    try:
+                        _r2_up_bytes += int(Path(_it_u["path"]).stat().st_size)
+                    except OSError:
+                        pass
+            _ep_up_n = len({int(_it_u["ep_n"]) for _it_u in ordered_items}) or len(ordered_items)
+            _s_lbl_cost = (series_pick if series_pick and series_pick != SERIES_NEW_OPT else series_name) or out_dir_p.name
+            _g_rate_cfg = load_settings().get("gpu_hourly_rate")
+            _g_rate_eff = float(_g_rate_cfg) if _g_rate_cfg is not None else cost_tracker.detect_gpu_and_rate()[1]
+            cost_tracker.record_batch_run(
+                series=_s_lbl_cost,
+                episodes_count=_ep_up_n,
+                elapsed_sec=time.monotonic() - upload_t0,
+                gpu_hourly_rate=_g_rate_eff,
+                kind="upload",
+                r2_uploaded_bytes=_r2_up_bytes,
+            )
+            if _r2_up_bytes > 0 and r2_account_id and r2_access_key and r2_secret_key and r2_bucket:
+                _u_snap = r2_bucket_usage(r2_account_id, r2_access_key, r2_secret_key, r2_bucket)
+                cost_tracker.save_r2_snapshot(_u_snap)
+        except Exception:
+            pass
         yield (
             render_progress_hud(100.0, "S-PORTAL · UPLOAD COMPLETE", "اكتمل رفع السيرفرات بالتوازي سيرفر ورا التاني!", "100% Cloud Sync", job_state["folder"], mode="done"),
             "\n".join(logs[-150:]),
@@ -4182,6 +4231,23 @@ def _build_clear_flow(cfg, demo=None):
     upload_status = gr.State("")
     batch_pos = gr.State(0)
     batch_go = gr.State("")
+
+    _det_gpu_name, _det_gpu_rate = cost_tracker.detect_gpu_and_rate()
+    _init_gpu_rate = float(cfg["gpu_hourly_rate"]) if cfg.get("gpu_hourly_rate") is not None else _det_gpu_rate
+    _init_r2_budget = float(cfg.get("r2_monthly_budget") or 10.0)
+    _init_pod_storage = float(cfg.get("pod_storage_usd_month") or 0.0)
+    _init_sum = cost_tracker.build_cost_summary(_init_gpu_rate, _init_r2_budget, _init_pod_storage)
+
+    cost_strip_html = gr.HTML(cost_tracker.render_cost_strip_html(_init_sum))
+    with gr.Accordion("📊 لوحة التكاليف والميزانية (Cost Dashboard — RunPod GPU + Cloudflare R2 + AI)", open=False):
+        with gr.Row():
+            gpu_rate_ctrl = gr.Number(value=_init_gpu_rate, precision=3, minimum=0, label=f"💵 سعر كرت RunPod ($/ساعة) · المكتشف: {_det_gpu_name}")
+            r2_budget_ctrl = gr.Number(value=_init_r2_budget, precision=2, minimum=0, label="☁️ ميزانية Cloudflare R2 الشهرية ($)")
+            pod_storage_ctrl = gr.Number(value=_init_pod_storage, precision=2, minimum=0, label="💾 تكلفة مساحة البود ($/شهر - اختياري)")
+        with gr.Row():
+            cost_refresh_btn = gr.Button("🔄 تحديث الأرقام وفحص Cloudflare R2 الآن", variant="primary", size="sm")
+            cost_reset_btn = gr.Button("🗑️ تصفير سجل الدفعات", variant="secondary", size="sm")
+        cost_dash_html = gr.HTML(cost_tracker.render_cost_dashboard_html(_init_sum))
     with gr.Column(elem_classes=["ippo-step-card","arena-card","ippo-s1"]) as source_group:
         gr.HTML(_ippo_title(1,"WEIGH-IN","ارفع التورنت الأول ← الأداة تطلع الأنمي والموسم والحلقة تلقائياً"))
         source = gr.Textbox(label="1️⃣ روابط التورنت / الماجنت (رابط في كل سطر)", lines=2, placeholder="الصق رابط ماجنت أو مسار مجلد...")
@@ -4694,6 +4760,7 @@ def _build_clear_flow(cfg, demo=None):
                 logo_v,cfg.get("logo_opacity",0.47),cfg.get("logo_scale",0.115),[],{},False,count_v,"grid","",items,selection,ext_quals,float(offset_v or 0.0),season_val]
         completed = False
         last_job = {}
+        run_t0 = time.monotonic()
         for result in step_batch_process(*args):
             result = list(result)
             failed = isinstance(result[8],dict) and result[8].get("visible") is True
@@ -4705,6 +4772,22 @@ def _build_clear_flow(cfg, demo=None):
                    gr.update(visible=failed),gr.update(visible=not failed and not complete),gr.update(visible=complete))
         if completed:
             _delete_batch_subs(items, selection)
+            try:
+                _out_files = (last_job or {}).get("files") or []
+                _out_b = sum(Path(f).stat().st_size for f in _out_files if Path(f).is_file())
+                _g_r = load_settings().get("gpu_hourly_rate")
+                _g_r_eff = float(_g_r) if _g_r is not None else cost_tracker.detect_gpu_and_rate()[1]
+                cost_tracker.record_batch_run(
+                    series=anime or "Anime",
+                    episodes_count=len(items),
+                    elapsed_sec=time.monotonic() - run_t0,
+                    gpu_hourly_rate=_g_r_eff,
+                    output_bytes=_out_b,
+                    ai_mode=("manual" if bool(disable_api_v) else str(provider_v)),
+                    kind="process",
+                )
+            except Exception:
+                pass
     key_inputs = [
         dood_key, dood_mirror, mp4_key, uq_key, uq_domain, sw_key, fm_key, px_key, gf_token,
         key, upfiles_key, tg_bot_token, tg_bot_chat_id,
@@ -5298,6 +5381,7 @@ def _build_clear_flow(cfg, demo=None):
                 b_manifest, b_choices, ext_quals, float(offset_v or 0.0), season_val,
             ]
             b_job: Dict[str, Any] = {}
+            ap_burn_t0 = time.monotonic()
             for res_b in step_batch_process(*burn_args):
                 if isinstance(res_b[7], dict) and res_b[7].get("files"):
                     b_job = res_b[7]
@@ -5318,6 +5402,22 @@ def _build_clear_flow(cfg, demo=None):
                     gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
                 ) + _ap_tail
             _delete_batch_subs(b_manifest, b_choices)
+            if b_job and b_job.get("files"):
+                try:
+                    _ap_b = sum(Path(f).stat().st_size for f in b_job.get("files", []) if Path(f).is_file())
+                    _g_ap = load_settings().get("gpu_hourly_rate")
+                    _g_ap_eff = float(_g_ap) if _g_ap is not None else cost_tracker.detect_gpu_and_rate()[1]
+                    cost_tracker.record_batch_run(
+                        series=anime_eff,
+                        episodes_count=len(b_manifest),
+                        elapsed_sec=time.monotonic() - ap_burn_t0,
+                        gpu_hourly_rate=_g_ap_eff,
+                        output_bytes=_ap_b,
+                        ai_mode=("manual" if bool(disable_api_v) else str(provider_v)),
+                        kind="process",
+                    )
+                except Exception:
+                    pass
             if not b_job or not b_job.get("files"):
                 _ap_log(f"⚠️ الدفعة {b_idx} لم تنتج ملفات — تخطي.")
                 continue
@@ -5450,7 +5550,65 @@ def _build_clear_flow(cfg, demo=None):
         source_group, subtitle_group, processing_group, result_group, status, again,
         manifest, choices, mirai_note, ai_handoff_group, ai_handoff_alert, ai_prompt_box, ai_en_files,
     ]
-    autopilot_btn.click(run_autopilot, autopilot_inputs, autopilot_outputs)
+    def _refresh_cost_ui(g_rate, r2_bgt, pod_st, acct, ak, sk, bkt, probe_r2=False):
+        save_cost_prefs(g_rate, r2_bgt, pod_st)
+        cur_s = load_settings()
+        acct_e = (acct or "").strip() or cur_s.get("r2_account_id", "")
+        ak_e = (ak or "").strip() or cur_s.get("r2_access_key_id", "")
+        sk_e = (sk or "").strip() or cur_s.get("r2_secret_access_key", "")
+        bkt_e = (bkt or "").strip() or cur_s.get("r2_bucket", "")
+        live_u = None
+        if probe_r2 and acct_e and ak_e and sk_e and bkt_e:
+            live_u = r2_bucket_usage(acct_e, ak_e, sk_e, bkt_e)
+            if live_u.get("ok"):
+                cost_tracker.save_r2_snapshot(live_u)
+        summary = cost_tracker.build_cost_summary(
+            gpu_hourly_rate=g_rate,
+            r2_budget_usd=float(r2_bgt or 0.0),
+            pod_storage_usd_month=float(pod_st or 0.0),
+            live_r2_usage=live_u,
+        )
+        return cost_tracker.render_cost_strip_html(summary), cost_tracker.render_cost_dashboard_html(summary)
+
+    def _reset_cost_ui(g_rate, r2_bgt, pod_st):
+        cost_tracker.reset_ledger()
+        summary = cost_tracker.build_cost_summary(
+            gpu_hourly_rate=g_rate,
+            r2_budget_usd=float(r2_bgt or 0.0),
+            pod_storage_usd_month=float(pod_st or 0.0),
+        )
+        return cost_tracker.render_cost_strip_html(summary), cost_tracker.render_cost_dashboard_html(summary)
+
+    _cost_inputs = [gpu_rate_ctrl, r2_budget_ctrl, pod_storage_ctrl, r2_account_id, r2_access_key, r2_secret_key, r2_bucket]
+    cost_refresh_btn.click(
+        lambda g, b, p, a, ak, sk, bk: _refresh_cost_ui(g, b, p, a, ak, sk, bk, probe_r2=True),
+        _cost_inputs,
+        [cost_strip_html, cost_dash_html],
+        queue=False,
+    )
+    cost_reset_btn.click(_reset_cost_ui, [gpu_rate_ctrl, r2_budget_ctrl, pod_storage_ctrl], [cost_strip_html, cost_dash_html], queue=False)
+    for _cc in (gpu_rate_ctrl, r2_budget_ctrl, pod_storage_ctrl):
+        _cc.change(
+            lambda g, b, p, a, ak, sk, bk: _refresh_cost_ui(g, b, p, a, ak, sk, bk, probe_r2=False),
+            _cost_inputs,
+            [cost_strip_html, cost_dash_html],
+            queue=False,
+        )
+    if demo is not None:
+        demo.load(
+            lambda g, b, p, a, ak, sk, bk: _refresh_cost_ui(g, b, p, a, ak, sk, bk, probe_r2=False),
+            _cost_inputs,
+            [cost_strip_html, cost_dash_html],
+            queue=False,
+        )
+
+    autopilot_ev = autopilot_btn.click(run_autopilot, autopilot_inputs, autopilot_outputs)
+    autopilot_ev.then(
+        lambda g, b, p, a, ak, sk, bk: _refresh_cost_ui(g, b, p, a, ak, sk, bk, probe_r2=False),
+        _cost_inputs,
+        [cost_strip_html, cost_dash_html],
+        queue=False,
+    )
     def _batch_reset(items, job_state, pos, selected, bsz=BATCH_SIZE, keep_for_zip=False):
         _wipe_episode_files(items, job_state, keep_outputs=bool(keep_for_zip))
         bsz_n = _clamp_batch_size(bsz)
@@ -5484,8 +5642,18 @@ def _build_clear_flow(cfg, demo=None):
     wipe_yes.click(_batch_reset, [manifest, job, batch_pos, picks, batch_size_ctrl, keep_for_season_zip], batch_outputs).then(chain_download, chain_inputs, chain_outputs)
     wipe_no.click(lambda: gr.update(visible=False), outputs=[wipe_confirm], queue=False)
     start.click(lambda: (gr.update(interactive=False), gr.update(visible=False)), outputs=[again, wipe_confirm], queue=False)
-    upload_event.then(lambda: gr.update(interactive=True), outputs=[again], queue=False)
-    upload_event2.then(lambda: gr.update(interactive=True), outputs=[again], queue=False)
+    upload_event.then(lambda: gr.update(interactive=True), outputs=[again], queue=False).then(
+        lambda g, b, p, a, ak, sk, bk: _refresh_cost_ui(g, b, p, a, ak, sk, bk, probe_r2=False),
+        _cost_inputs,
+        [cost_strip_html, cost_dash_html],
+        queue=False,
+    )
+    upload_event2.then(lambda: gr.update(interactive=True), outputs=[again], queue=False).then(
+        lambda g, b, p, a, ak, sk, bk: _refresh_cost_ui(g, b, p, a, ak, sk, bk, probe_r2=False),
+        _cost_inputs,
+        [cost_strip_html, cost_dash_html],
+        queue=False,
+    )
 if __name__ == "__main__":
     ui = build_ui()
     user, pwd = os.environ.get("UI_USER", "").strip(), os.environ.get("UI_PASS", "").strip()

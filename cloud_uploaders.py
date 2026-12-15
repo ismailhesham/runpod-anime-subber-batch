@@ -588,3 +588,64 @@ def upload_to_cloudflare_r2(
         "embed_url": direct_url,
         "download_url": direct_url,
     }
+
+
+def r2_bucket_usage(
+    account_id: str,
+    access_key_id: str,
+    secret_access_key: str,
+    bucket: str,
+    max_pages: int = 10,
+) -> Dict[str, Any]:
+    """List objects in Cloudflare R2 bucket via S3 ListObjectsV2 to measure exact storage & per-series size."""
+    acct = _clean_r2_account_id(account_id)
+    ak = (access_key_id or "").strip()
+    sk = (secret_access_key or "").strip()
+    bkt = (bucket or "").strip()
+    if not (acct and ak and sk and bkt):
+        return {"ok": False, "error": "بيانات Cloudflare R2 غير مكتملة", "total_bytes": 0, "object_count": 0, "by_series": {}}
+
+    bkt_enc = urllib.parse.quote(bkt, safe="-_.~")
+    canonical_uri = f"/{bkt_enc}"
+    total_bytes = 0
+    object_count = 0
+    by_series: Dict[str, int] = {}
+    token = ""
+
+    try:
+        for _ in range(max_pages):
+            qp: List[Tuple[str, str]] = [("list-type", "2"), ("max-keys", "1000")]
+            if token:
+                qp.append(("continuation-token", token))
+            _, _, xml_bytes = _r2_s3_request("GET", acct, ak, sk, canonical_uri, query_params=qp, timeout=20)
+            root = ET.fromstring(xml_bytes.decode("utf-8", errors="replace"))
+            # Strip XML namespace if present
+            for elem in root.iter():
+                if "}" in elem.tag:
+                    elem.tag = elem.tag.split("}", 1)[1]
+            for obj in root.findall("Contents"):
+                k_txt = (obj.findtext("Key") or "").strip()
+                sz = int(obj.findtext("Size") or "0")
+                total_bytes += sz
+                object_count += 1
+                prefix = k_txt.split("/", 1)[0] if "/" in k_txt else "(ملفات مباشرة)"
+                by_series[prefix] = by_series.get(prefix, 0) + sz
+            is_trunc = (root.findtext("IsTruncated") or "").strip().lower() == "true"
+            token = (root.findtext("NextContinuationToken") or "").strip()
+            if not (is_trunc and token):
+                break
+        return {
+            "ok": True,
+            "error": "",
+            "total_bytes": total_bytes,
+            "object_count": object_count,
+            "by_series": by_series,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": str(exc),
+            "total_bytes": total_bytes,
+            "object_count": object_count,
+            "by_series": by_series,
+        }
