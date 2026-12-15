@@ -36,6 +36,9 @@ SECRET_KEYS = (
     "R2_ACCOUNT_ID",
     "R2_ACCESS_KEY_ID",
     "R2_SECRET_ACCESS_KEY",
+    "GEMINI_API_KEY",
+    "WP_INGEST_KEY",
+    "VAST_API_KEY",
 )
 
 SETTING_MAP = {
@@ -44,6 +47,8 @@ SETTING_MAP = {
     "WP_SITE_URL": "wp_site_url",
     "R2_BUCKET": "r2_bucket",
     "R2_PUBLIC_URL": "r2_public_url",
+    "NYAA_WATCHLIST_JSON": "nyaa_watchlist_json",
+    "AUTO_OLD_QUEUE_JSON": "auto_old_queue_json",
 }
 
 GLOSSARY_DIR = Path(os.environ.get("RUNPOD_GLOSSARY_ROOT", "/workspace/glossaries"))

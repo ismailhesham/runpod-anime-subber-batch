@@ -769,6 +769,20 @@ def cf_vault_pull(vault_url: str, vault_user: str, vault_pass: str):
             clean.get("R2_BUCKET", cur_s.get("r2_bucket", "")),
             clean.get("R2_PUBLIC_URL", cur_s.get("r2_public_url", "")),
         )
+        try:
+            _auto_cfg = json.loads(SETTINGS_FILE.read_text(encoding="utf-8")) if SETTINGS_FILE.is_file() else {}
+            if not isinstance(_auto_cfg, dict):
+                _auto_cfg = {}
+            for _rk, _sk in (
+                ("WP_SITE_URL", "wp_site_url"),
+                ("NYAA_WATCHLIST_JSON", "nyaa_watchlist_json"),
+                ("AUTO_OLD_QUEUE_JSON", "auto_old_queue_json"),
+            ):
+                if clean.get(_rk):
+                    _auto_cfg[_sk] = clean[_rk]
+            SETTINGS_FILE.write_text(json.dumps(_auto_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
         return _recall_tuple(f"☁️✅ تم استدعاء {len(keys)} مفتاح من Cloudflare Worker بنجاح وحفظها على البود!")
     except Exception as exc:
         return _recall_tuple(f"❌ فشل الاستدعاء من Cloudflare: {exc}")
@@ -807,7 +821,19 @@ def cf_vault_push(
             "R2_SECRET_ACCESS_KEY": c.get("r2_secret_access_key", ""),
             "R2_BUCKET": c.get("r2_bucket", ""),
             "R2_PUBLIC_URL": c.get("r2_public_url", ""),
+            "WP_SITE_URL": c.get("wp_site_url", ""),
+            "NYAA_WATCHLIST_JSON": c.get("nyaa_watchlist_json", ""),
+            "AUTO_OLD_QUEUE_JSON": c.get("auto_old_queue_json", ""),
         }
+        try:
+            if SECRETS_FILE.is_file():
+                _sec_cur = json.loads(SECRETS_FILE.read_text(encoding="utf-8"))
+                if isinstance(_sec_cur, dict):
+                    for _ak in ("GEMINI_API_KEY", "WP_INGEST_KEY", "VAST_API_KEY"):
+                        if str(_sec_cur.get(_ak) or "").strip():
+                            payload_keys[_ak] = str(_sec_cur[_ak]).strip()
+        except Exception:
+            pass
         payload_keys = {k: str(v).strip() for k, v in payload_keys.items() if str(v or "").strip()}
         res = _cf_vault_call(vault_url, vault_user, vault_pass, "set", keys=payload_keys)
         return f"☁️✅ تم حفظ وتشفير {res.get('saved', len(payload_keys))} مفتاح في Cloudflare Worker KV بنجاح!"
@@ -1946,17 +1972,21 @@ def step_batch_process(
 
             entries_p = parse_source_subtitles(source_sub_p)
 
-            if (api_key.strip() or "Local" in provider) and not glossary_box["val"]:
-                glossary_box["val"] = load_or_extract_series_glossary(
-                    series_name=series_name,
-                    entries=entries_p,
-                    is_raw_whisper=is_raw_whisper_p,
-                    provider=_provider_key(provider),
-                    api_key=api_key,
-                    model_name=llm_model,
-                    base_url=base_url,
-                    log_cb=cb,
-                )
+            _has_ai_key = bool(api_key.strip() or "Local" in provider or os.environ.get("DEEPSEEK_API_KEY") or _provider_key(provider) == "gemini")
+            if _has_ai_key and not glossary_box["val"]:
+                try:
+                    glossary_box["val"] = load_or_extract_series_glossary(
+                        series_name=series_name,
+                        entries=entries_p,
+                        is_raw_whisper=is_raw_whisper_p,
+                        provider=_provider_key(provider),
+                        api_key=api_key,
+                        model_name=llm_model,
+                        base_url=base_url,
+                        log_cb=cb,
+                    )
+                except ValueError:
+                    pass
 
             reused_p: Dict[int, str] = {}
             if tmem:
@@ -4248,6 +4278,157 @@ def _build_clear_flow(cfg, demo=None):
             cost_refresh_btn = gr.Button("🔄 تحديث الأرقام وفحص Cloudflare R2 الآن", variant="primary", size="sm")
             cost_reset_btn = gr.Button("🗑️ تصفير سجل الدفعات", variant="secondary", size="sm")
         cost_dash_html = gr.HTML(cost_tracker.render_cost_dashboard_html(_init_sum))
+
+    with gr.Accordion("🤖 نظام الأتمتة الكاملة (Vast.ai + RSS الحلقات الجديدة + طابور المواسم القديمة + النشر المباشر لووردبريس)", open=False):
+        import auto_queue as _aq_mod
+        import vast_orchestrator as _vo_mod
+        import wp_publisher as _wp_mod
+        _init_secs = json.loads(SECRETS_FILE.read_text(encoding="utf-8")) if SECRETS_FILE.is_file() else {}
+        if not isinstance(_init_secs, dict):
+            _init_secs = {}
+        _init_q = _aq_mod.load_queues()
+        _init_wp_u, _init_wp_k = _wp_mod.resolve_wp_credentials(
+            site_url=str(cfg.get("wp_site_url") or _init_secs.get("WP_SITE_URL") or ""),
+            ingest_key=str(_init_secs.get("WP_INGEST_KEY") or ""),
+        )
+        gr.Markdown("النظام يراقب **Nyaa RSS** + **طابور المواسم القديمة** كل 20 دقيقة عبر GitHub Actions بتكلفة **$0 خمول**، ويُشغّل كرت **Vast.ai** عند وجود حلقات جديدة فقط، ويترجم بـ **Mirai ← Gemini ← DeepSeek** ويرسل الحلقات **مباشرة لووردبريس** (فيُنشر في تيليجرام والتطبيق تلقائياً).")
+        with gr.Row():
+            auto_wp_url = gr.Textbox(value=_init_wp_u, label="🌐 رابط موقع ووردبريس (WP_SITE_URL)", placeholder="https://animerza.com")
+            auto_wp_key = gr.Textbox(value=_init_wp_k, type="password", label="🔑 مفتاح النشر السري (WP_INGEST_KEY)")
+            auto_vast_key = gr.Textbox(value=str(os.environ.get("VAST_API_KEY") or _init_secs.get("VAST_API_KEY") or ""), type="password", label="⚡ مفتاح Vast.ai API (VAST_API_KEY)")
+            auto_gemini_key = gr.Textbox(value=str(os.environ.get("GEMINI_API_KEY") or _init_secs.get("GEMINI_API_KEY") or ""), type="password", label="✨ مفتاح Gemini API (احتياطي قبل DeepSeek)")
+        with gr.Row():
+            wl_title_in = gr.Textbox(label="📺 أنمي جاري (لـ RSS)", placeholder="Kusuriya no Hitorigoto", scale=2)
+            wl_season_in = gr.Number(value=1, precision=0, minimum=1, label="الموسم", scale=1)
+            wl_query_in = gr.Textbox(label="بحث Nyaa RSS", placeholder="SubsPlease Kusuriya 1080p", scale=2)
+            wl_add_btn = gr.Button("➕ إضافة للمتابعة", size="sm")
+        auto_wl_json = gr.Textbox(value=json.dumps(_init_q["watchlist"], ensure_ascii=False, indent=2), lines=4, label="📋 قائمة متابعة الحلقات الجديدة (NYAA_WATCHLIST_JSON)")
+        with gr.Row():
+            oq_title_in = gr.Textbox(label="📦 موسم قديم (اسم الأنمي)", placeholder="Steins;Gate", scale=2)
+            oq_season_in = gr.Number(value=1, precision=0, minimum=1, label="الموسم", scale=1)
+            oq_link_in = gr.Textbox(label="رابط الماجنت / التورنت للموسم الكامل", placeholder="magnet:?xt=...", scale=3)
+            oq_batch_in = gr.Number(value=12, precision=0, minimum=1, maximum=35, label="عدد الحلقات/جلسة", scale=1)
+            oq_add_btn = gr.Button("➕ إضافة للطابور", size="sm")
+        auto_oq_json = gr.Textbox(value=json.dumps(_init_q["old_queue"], ensure_ascii=False, indent=2), lines=4, label="📋 طابور المواسم القديمة (AUTO_OLD_QUEUE_JSON)")
+        with gr.Row():
+            auto_save_btn = gr.Button("💾 حفظ مفاتيح وطوابير الأتمتة (محلياً + Cloudflare Vault)", variant="primary", size="sm")
+            auto_dry_btn = gr.Button("🔍 فحص RSS والطوابير الآن ($0 Dry-Run)", variant="secondary", size="sm")
+            auto_run_now_btn = gr.Button("🚀 تشغيل دفعة الأتمتة الآن على هذا السيرفر", variant="secondary", size="sm")
+        auto_status_md = gr.Markdown("جاهز للأتمتة الكاملة.")
+
+        def _ui_add_watchlist(cur_json, title_v, seas_v, q_v):
+            try:
+                arr = json.loads(cur_json or "[]")
+                if not isinstance(arr, list):
+                    arr = []
+            except Exception:
+                arr = []
+            if (title_v or "").strip():
+                arr.append({
+                    "title": title_v.strip(),
+                    "season": max(1, int(seas_v or 1)),
+                    "rss_query": (q_v or title_v).strip(),
+                    "status": "airing",
+                    "enabled": True,
+                    "extra_qualities": [720, 480],
+                })
+            return json.dumps(arr, ensure_ascii=False, indent=2), "", 1, ""
+
+        def _ui_add_old_queue(cur_json, title_v, seas_v, lnk_v, bsz_v):
+            try:
+                arr = json.loads(cur_json or "[]")
+                if not isinstance(arr, list):
+                    arr = []
+            except Exception:
+                arr = []
+            if (title_v or "").strip() and (lnk_v or "").strip():
+                arr.append({
+                    "id": f"job_{len(arr)+1}_{int(time.time())}",
+                    "title": title_v.strip(),
+                    "season": max(1, int(seas_v or 1)),
+                    "source_link": lnk_v.strip(),
+                    "status": "completed",
+                    "batch_size": max(1, min(35, int(bsz_v or 12))),
+                    "extra_qualities": [720, 480],
+                    "state": "pending",
+                })
+            return json.dumps(arr, ensure_ascii=False, indent=2), "", 1, "", 12
+
+        def _ui_save_auto_cfg(wp_u, wp_k, vast_k, gem_k, wl_raw, oq_raw, v_url, v_user, v_pass):
+            try:
+                wl_list = json.loads(wl_raw or "[]")
+                oq_list = json.loads(oq_raw or "[]")
+                if not isinstance(wl_list, list) or not isinstance(oq_list, list):
+                    return "❌ صيغة JSON للطوابير لازم تكون List [ ... ]."
+            except Exception as exc:
+                return f"❌ خطأ في JSON الطوابير: {exc}"
+            _persist_secrets({
+                "WP_SITE_URL": (wp_u or "").strip(),
+                "WP_INGEST_KEY": (wp_k or "").strip(),
+                "VAST_API_KEY": (vast_k or "").strip(),
+                "GEMINI_API_KEY": (gem_k or "").strip(),
+            })
+            _cur = json.loads(SETTINGS_FILE.read_text(encoding="utf-8")) if SETTINGS_FILE.is_file() else {}
+            if not isinstance(_cur, dict):
+                _cur = {}
+            _cur["wp_site_url"] = (wp_u or "").strip()
+            SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            SETTINGS_FILE.write_text(json.dumps(_cur, ensure_ascii=False, indent=2), encoding="utf-8")
+            _aq_mod.save_queues(wl_list, oq_list, push_vault=False)
+            msg_s = "✅ تم حفظ مفاتيح وطوابير الأتمتة محلياً."
+            if (v_user or "").strip() and (v_pass or ""):
+                try:
+                    _cf_vault_call(
+                        v_url or os.environ.get("CF_VAULT_URL") or "https://animerza.marway831.workers.dev",
+                        v_user, v_pass, "set",
+                        keys={k: v for k, v in {
+                            "WP_SITE_URL": (wp_u or "").strip(),
+                            "WP_INGEST_KEY": (wp_k or "").strip(),
+                            "VAST_API_KEY": (vast_k or "").strip(),
+                            "GEMINI_API_KEY": (gem_k or "").strip(),
+                            "NYAA_WATCHLIST_JSON": json.dumps(wl_list, ensure_ascii=False),
+                            "AUTO_OLD_QUEUE_JSON": json.dumps(oq_list, ensure_ascii=False),
+                        }.items() if v},
+                    )
+                    msg_s += " ☁️ وتم رفعها وتشفيرها على Cloudflare Vault ليعمل بها Vast.ai + GitHub Actions!"
+                except Exception as exc:
+                    msg_s += f" (⚠️ تعذر الرفع على Cloudflare: {exc})"
+            return msg_s
+
+        def _ui_dry_run_auto(wp_u, wp_k, wl_raw, oq_raw):
+            try:
+                wl_list = json.loads(wl_raw or "[]")
+                oq_list = json.loads(oq_raw or "[]")
+                _aq_mod.save_queues(wl_list, oq_list, push_vault=False)
+                if (wp_u or "").strip():
+                    os.environ["WP_SITE_URL"] = wp_u.strip()
+                if (wp_k or "").strip():
+                    os.environ["WP_INGEST_KEY"] = wp_k.strip()
+            except Exception as exc:
+                return f"❌ خطأ في JSON: {exc}"
+            lines = []
+            _vo_mod.orchestrate_once(dry_run=True, log_cb=lambda m: lines.append(m))
+            return "```\n" + "\n".join(lines) + "\n```"
+
+        def _ui_run_auto_now(wl_raw, oq_raw):
+            try:
+                wl_list = json.loads(wl_raw or "[]")
+                oq_list = json.loads(oq_raw or "[]")
+                _aq_mod.save_queues(wl_list, oq_list, push_vault=False)
+            except Exception as exc:
+                yield f"❌ خطأ في JSON: {exc}"
+                return
+            lines = []
+            def _lcb(m):
+                lines.append(str(m))
+            res = _aq_mod.run_once(max_episodes=12, self_stop=False, log_cb=_lcb)
+            lines.append(f"🏁 انتهى التشغيل الآلي: تم معالجة {res.get('processed', 0)} حلقة.")
+            yield "```\n" + "\n".join(lines[-80:]) + "\n```"
+
+        wl_add_btn.click(_ui_add_watchlist, [auto_wl_json, wl_title_in, wl_season_in, wl_query_in], [auto_wl_json, wl_title_in, wl_season_in, wl_query_in], queue=False)
+        oq_add_btn.click(_ui_add_old_queue, [auto_oq_json, oq_title_in, oq_season_in, oq_link_in, oq_batch_in], [auto_oq_json, oq_title_in, oq_season_in, oq_link_in, oq_batch_in], queue=False)
+        auto_dry_btn.click(_ui_dry_run_auto, [auto_wp_url, auto_wp_key, auto_wl_json, auto_oq_json], [auto_status_md], queue=False)
+        auto_run_now_btn.click(_ui_run_auto_now, [auto_wl_json, auto_oq_json], [auto_status_md])
     with gr.Column(elem_classes=["ippo-step-card","arena-card","ippo-s1"]) as source_group:
         gr.HTML(_ippo_title(1,"WEIGH-IN","ارفع التورنت الأول ← الأداة تطلع الأنمي والموسم والحلقة تلقائياً"))
         source = gr.Textbox(label="1️⃣ روابط التورنت / الماجنت (رابط في كل سطر)", lines=2, placeholder="الصق رابط ماجنت أو مسار مجلد...")
@@ -4429,6 +4610,12 @@ def _build_clear_flow(cfg, demo=None):
             with gr.Row():
                 cf_pull_btn = gr.Button("☁️ استدعاء كل المفاتيح من Cloudflare", variant="primary")
                 cf_push_btn = gr.Button("⬆️ حفظ ورفع المفاتيح على Cloudflare", variant="secondary")
+            auto_save_btn.click(
+                _ui_save_auto_cfg,
+                [auto_wp_url, auto_wp_key, auto_vast_key, auto_gemini_key, auto_wl_json, auto_oq_json, cf_vault_url, cf_vault_user, cf_vault_pass],
+                [auto_status_md],
+                queue=False,
+            )
             gr.Markdown("---")
             with gr.Row():
                 dood_key = gr.Textbox(value=cfg.get("dood_api_key",""), type="password", label="DoodStream API Key")

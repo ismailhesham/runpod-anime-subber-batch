@@ -1,0 +1,47 @@
+name: Animerza Zero-Idle Vast Watchdog
+
+on:
+  schedule:
+    # Check Nyaa RSS + Old Seasons Queue every 20 minutes ($0 when idle)
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+    inputs:
+      max_dph:
+        description: "Max Vast.ai hourly rate ($/hr)"
+        required: false
+        default: "0.25"
+      max_episodes:
+        description: "Max episodes per wake session"
+        required: false
+        default: "12"
+      dry_run:
+        description: "Dry run (do not rent GPU)"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Vast.ai Watchdog
+        env:
+          CF_VAULT_URL: ${{ secrets.CF_VAULT_URL }}
+          CF_VAULT_USER: ${{ secrets.CF_VAULT_USER }}
+          CF_VAULT_PASS: ${{ secrets.CF_VAULT_PASS }}
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          WP_SITE_URL: ${{ secrets.WP_SITE_URL }}
+          WP_INGEST_KEY: ${{ secrets.WP_INGEST_KEY }}
+        run: |
+          DPH="${{ inputs.max_dph || '0.25' }}"
+          MAX_EP="${{ inputs.max_episodes || '12' }}"
+          DRY="${{ inputs.dry_run == true && '--dry-run' || '' }}"
+          python3 vast_orchestrator.py --once --max-dph "$DPH" --max-episodes "$MAX_EP" $DRY

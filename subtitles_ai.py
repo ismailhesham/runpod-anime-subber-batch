@@ -746,6 +746,24 @@ def auto_align_subtitle_to_audio(
     return median_ms
 
 
+def _resolve_deepseek_fallback_key(fallback_api_key: str = "") -> str:
+    k = (fallback_api_key or "").strip()
+    if k:
+        return k
+    env_k = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+    if env_k:
+        return env_k
+    sec_path = os.environ.get("RUNPOD_SECRETS_FILE", "/workspace/subber_secrets.json")
+    try:
+        if os.path.isfile(sec_path):
+            data = json.loads(Path(sec_path).read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return str(data.get("DEEPSEEK_API_KEY") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _call_llm_json(
     system_prompt: str,
     user_payload: str,
@@ -754,11 +772,22 @@ def _call_llm_json(
     model_name: str,
     base_url: str,
     log_cb: Optional[Callable[[str], None]] = None,
+    fallback_api_key: str = "",
+    max_retries: int = 5,
 ) -> Dict:
-    """Unified LLM JSON caller with DeepSeek primary -> deepseek-chat fallback chain."""
+    """Unified LLM JSON caller with Gemini -> DeepSeek automatic fallback chain."""
     prov = (provider or "deepseek").lower()
     key = api_key.strip()
-    if not key and "local" not in prov:
+    ds_fallback = _resolve_deepseek_fallback_key(fallback_api_key)
+
+    if ("gemini" in prov or prov == "auto") and not key and ds_fallback:
+        if log_cb:
+            log_cb("🔄 لا يوجد مفتاح Gemini — التبديل التلقائي إلى DeepSeek API...")
+        prov = "deepseek"
+        key = ds_fallback
+        model_name = "deepseek-flash"
+        base_url = "https://api.deepseek.com"
+    elif not key and "local" not in prov:
         raise ValueError("يرجى إدخال مفتاح API Key في خانة الإعدادات أولاً.")
 
     if "gemini" in prov:
@@ -781,8 +810,9 @@ def _call_llm_json(
         candidates = [model_name.strip() or "deepseek-flash"]
 
     last_err: Optional[Exception] = None
+    attempts = max(1, int(max_retries))
     for m_idx, cand_model in enumerate(candidates):
-        for attempt in range(5):
+        for attempt in range(attempts):
             try:
                 if "gemini" in prov:
                     from google import genai
@@ -821,12 +851,33 @@ def _call_llm_json(
                 return json.loads(cleaned)
             except Exception as exc:
                 last_err = exc
-                wait_s = min(30.0, 2.0 * (2 ** attempt)) + random.uniform(0.0, 1.5)
-                if log_cb:
-                    log_cb(f"⚠️ محاولة {attempt + 1}/5 فشلت مع {cand_model} — إعادة المحاولة بعد {wait_s:.0f} ثانية...")
-                time.sleep(wait_s)
+                err_low = str(exc).lower()
+                if any(tok in err_low for tok in ("api_key_invalid", "invalid api key", "permission_denied", "401", "403", "404")):
+                    if log_cb:
+                        log_cb(f"⚠️ تعذر استخدام {cand_model} ({exc}) — تجاوز إعادة المحاولة.")
+                    break
+                if attempt + 1 < attempts:
+                    wait_s = min(30.0, 2.0 * (2 ** attempt)) + random.uniform(0.0, 1.5)
+                    if log_cb:
+                        log_cb(f"⚠️ محاولة {attempt + 1}/{attempts} فشلت مع {cand_model} — إعادة المحاولة بعد {wait_s:.0f} ثانية...")
+                    time.sleep(wait_s)
         if m_idx + 1 < len(candidates) and log_cb:
             log_cb(f"⚠️ تعذر الاستجابة من {cand_model} — جاري التحويل التلقائي للبديل {candidates[m_idx + 1]}...")
+
+    if "gemini" in prov and ds_fallback:
+        if log_cb:
+            log_cb("🔄 فشلت جميع نماذج Gemini — التحويل التلقائي إلى DeepSeek API...")
+        return _call_llm_json(
+            system_prompt=system_prompt,
+            user_payload=user_payload,
+            provider="deepseek",
+            api_key=ds_fallback,
+            model_name="deepseek-flash",
+            base_url="https://api.deepseek.com",
+            log_cb=log_cb,
+            fallback_api_key="",
+            max_retries=attempts,
+        )
 
     raise RuntimeError(f"فشل الاتصال بجميع النماذج ({candidates}): {last_err}")
 
@@ -1216,6 +1267,7 @@ def translate_entries(
     checkpoint_path: Optional[str] = None,
     batch_size: int = 35,
     log_cb: Optional[Callable[[str], None]] = None,
+    fallback_api_key: str = "",
 ) -> Dict[int, str]:
     to_translate = [e for e in entries if not e.keep_untranslated]
     if not to_translate:
@@ -1282,6 +1334,7 @@ def translate_entries(
             model_name=model_name,
             base_url=base_url,
             log_cb=log_cb,
+            fallback_api_key=fallback_api_key,
         )
         out: Dict[int, str] = {}
         for k, v in parsed.items():
@@ -1310,6 +1363,7 @@ def translate_entries(
                     model_name=model_name,
                     base_url=base_url,
                     log_cb=log_cb,
+                    fallback_api_key=fallback_api_key,
                 )
                 for rk, rv in rep.items():
                     try:
