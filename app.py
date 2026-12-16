@@ -4312,6 +4312,7 @@ def _build_clear_flow(cfg, demo=None):
         auto_oq_json = gr.Textbox(value=json.dumps(_init_q["old_queue"], ensure_ascii=False, indent=2), lines=4, label="📋 طابور المواسم القديمة (AUTO_OLD_QUEUE_JSON)")
         with gr.Row():
             auto_save_btn = gr.Button("💾 حفظ مفاتيح وطوابير الأتمتة (محلياً + Cloudflare Vault)", variant="primary", size="sm")
+            auto_pull_wp_btn = gr.Button("🔄 سحب الخطة والميزانية من ووردبريس", variant="secondary", size="sm")
             auto_dry_btn = gr.Button("🔍 فحص RSS والطوابير الآن ($0 Dry-Run)", variant="secondary", size="sm")
             auto_run_now_btn = gr.Button("🚀 تشغيل دفعة الأتمتة الآن على هذا السيرفر", variant="secondary", size="sm")
         auto_status_md = gr.Markdown("جاهز للأتمتة الكاملة.")
@@ -4425,8 +4426,26 @@ def _build_clear_flow(cfg, demo=None):
             lines.append(f"🏁 انتهى التشغيل الآلي: تم معالجة {res.get('processed', 0)} حلقة.")
             yield "```\n" + "\n".join(lines[-80:]) + "\n```"
 
+        def _ui_pull_wp_plan(wp_u, wp_k):
+            try:
+                pl = _wp_mod.fetch_auto_plan(wp_u or "", wp_k or "")
+                if not pl or not pl.get("ok"):
+                    return gr.skip(), gr.skip(), "⚠️ تأكد من إدخال رابط الموقع ومفتاح `WP_INGEST_KEY` الأول."
+                wl_j = json.dumps(pl.get("watchlist") or [], ensure_ascii=False, indent=2)
+                oq_j = json.dumps(pl.get("old_queue") or [], ensure_ascii=False, indent=2)
+                _aq_mod.save_queues(pl.get("watchlist") or [], pl.get("old_queue") or [], push_vault=False)
+                msg = (
+                    f"✅ تم سحب الخطة من ووردبريس (شهر {pl.get('month', '')}): "
+                    f"المتبقي **${float(pl.get('remaining_budget_usd', 0)):.2f}** من ميزانية **${float(pl.get('monthly_budget_usd', 0)):.2f}** "
+                    f"· حد السعر `${float(pl.get('max_vast_dph', 0.25)):.2f}/hr`"
+                )
+                return wl_j, oq_j, msg
+            except Exception as exc:
+                return gr.skip(), gr.skip(), f"❌ فشل سحب الخطة من ووردبريس: {exc}"
+
         wl_add_btn.click(_ui_add_watchlist, [auto_wl_json, wl_title_in, wl_season_in, wl_query_in], [auto_wl_json, wl_title_in, wl_season_in, wl_query_in], queue=False)
         oq_add_btn.click(_ui_add_old_queue, [auto_oq_json, oq_title_in, oq_season_in, oq_link_in, oq_batch_in], [auto_oq_json, oq_title_in, oq_season_in, oq_link_in, oq_batch_in], queue=False)
+        auto_pull_wp_btn.click(_ui_pull_wp_plan, [auto_wp_url, auto_wp_key], [auto_wl_json, auto_oq_json, auto_status_md], queue=False)
         auto_dry_btn.click(_ui_dry_run_auto, [auto_wp_url, auto_wp_key, auto_wl_json, auto_oq_json], [auto_status_md], queue=False)
         auto_run_now_btn.click(_ui_run_auto_now, [auto_wl_json, auto_oq_json], [auto_status_md])
     with gr.Column(elem_classes=["ippo-step-card","arena-card","ippo-s1"]) as source_group:

@@ -140,7 +140,7 @@ def create_worker_instance(
     env_map: Dict[str, str] = {
         "ANIMERZA_AUTO_HEADLESS": "1",
     }
-    for k in ("CF_VAULT_URL", "CF_VAULT_USER", "CF_VAULT_PASS"):
+    for k in ("CF_VAULT_URL", "CF_VAULT_USER", "CF_VAULT_PASS", "WP_SITE_URL", "WP_INGEST_KEY", "VAST_API_KEY"):
         val = (os.environ.get(k) or "").strip()
         if val:
             env_map[k] = val
@@ -192,10 +192,10 @@ def pull_vault_if_configured(log_cb: Optional[Callable[[str], None]] = None) -> 
 
 
 def check_pending_work(log_cb: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
-    """Inspect Nyaa RSS + WordPress + Old Seasons queue with ZERO GPU cost."""
-    queues = auto_queue.load_queues()
-    watchlist = queues["watchlist"]
-    old_queue = queues["old_queue"]
+    """Inspect WP Monthly Plan + Nyaa RSS + Old Seasons queue with ZERO GPU cost."""
+    plan = auto_queue.load_live_plan(log_cb=log_cb)
+    watchlist = list(plan.get("watchlist") or [])
+    old_queue = list(plan.get("old_queue") or [])
     site_url, ingest_key = wp_publisher.resolve_wp_credentials()
 
     ongoing = auto_queue.find_pending_ongoing_releases(watchlist, site_url, ingest_key, log_cb=log_cb)
@@ -205,6 +205,7 @@ def check_pending_work(log_cb: Optional[Callable[[str], None]] = None) -> Dict[s
         and str(j.get("source_link") or "").strip()
     ]
     return {
+        "plan": plan,
         "ongoing_count": len(ongoing),
         "old_count": len(old_pending),
         "total_pending": len(ongoing) + len(old_pending),
@@ -223,9 +224,26 @@ def orchestrate_once(
     pull_vault_if_configured(log_cb=log)
 
     summary = check_pending_work(log_cb=log)
+    plan = summary["plan"]
+    if not plan.get("auto_enabled", True):
+        log("⏸️ الأتمتة متوقفة حالياً من لوحة تحكم الموقع (auto_enabled=false).")
+        return {"action": "disabled", "summary": summary}
+
+    budget_cap = float(plan.get("monthly_budget_usd") or 0.0)
+    remaining_budget = float(plan.get("remaining_budget_usd") or 0.0)
+    if budget_cap > 0.0 and remaining_budget <= 0.05:
+        log(
+            f"🛑 تم بلوغ سقف الميزانية الشهرية (${plan.get('spent_this_month_usd', 0):.2f} / "
+            f"${budget_cap:.2f}) — لن يتم تشغيل أي جهاز Vast.ai."
+        )
+        return {"action": "budget_exhausted", "summary": summary}
+
+    eff_dph = min(float(max_dph), float(plan.get("max_vast_dph") or max_dph))
+    eff_eps = min(int(max_episodes), max(1, int(plan.get("max_episodes_per_run") or max_episodes)))
+
     log(
-        f"📊 فحص الطابور ($0 GPU): {summary['ongoing_count']} حلقة أسبوعية جديدة + "
-        f"{summary['old_count']} موسم قديم قيد الانتظار."
+        f"📊 فحص الخطة ($0 GPU · المتبقي من الميزانية ${remaining_budget:.2f}): "
+        f"{summary['ongoing_count']} حلقة أسبوعية جديدة + {summary['old_count']} موسم قديم قيد الانتظار."
     )
     if summary["total_pending"] <= 0:
         log("😴 لا يوجد أي عمل جديد الآن — جهاز Vast.ai سيظل مغلقاً ($0.00).")
@@ -241,7 +259,7 @@ def orchestrate_once(
         return {"action": "missing_vast_key", "summary": summary}
 
     if dry_run:
-        log("🧪 [DRY-RUN] العمل جاهز وسيتم طلب أرخص GPU على Vast.ai في التشغيل الفعلي.")
+        log(f"🧪 [DRY-RUN] العمل جاهز (الحد ${eff_dph:.2f}/hr · حتى {eff_eps} حلقة).")
         return {"action": "dry_run_would_launch", "summary": summary}
 
     instances = list_instances(vast_key)
@@ -253,15 +271,21 @@ def orchestrate_once(
         )
         return {"action": "already_running", "instance": active, "summary": summary}
 
-    offer = search_cheapest_gpu_offer(vast_key, max_dph=max_dph)
+    offer = search_cheapest_gpu_offer(vast_key, max_dph=eff_dph)
     if not offer:
-        raise RuntimeError(f"لا توجد عروض Vast.ai متاحة بسعر <= ${max_dph:.2f}/ساعة حالياً.")
+        raise RuntimeError(f"لا توجد عروض Vast.ai متاحة بسعر <= ${eff_dph:.2f}/ساعة حالياً.")
 
     log(
         f"🚀 تشغيل Vast.ai تلقائياً: {offer.get('gpu_name')} "
         f"(${float(offer.get('dph_total') or 0):.3f}/hr · Offer {offer.get('id')})..."
     )
-    created = create_worker_instance(vast_key, int(offer["id"]), max_episodes=max_episodes)
+    created = create_worker_instance(vast_key, int(offer["id"]), max_episodes=eff_eps)
+    try:
+        wp_publisher.report_auto_plan(
+            event_log=f"إقلاع Vast.ai ({offer.get('gpu_name')} · ${float(offer.get('dph_total') or 0):.3f}/hr) لمعالجة {summary['total_pending']} مهمة."
+        )
+    except Exception:
+        pass
     log(f"✅ تم إطلاق Vast.ai بنجاح: {created}")
     return {"action": "launched", "offer": offer, "created": created, "summary": summary}
 

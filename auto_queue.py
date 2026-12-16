@@ -45,7 +45,19 @@ def _write_json(path: Path, data: Any) -> None:
 
 
 def load_queues() -> Dict[str, List[Dict[str, Any]]]:
-    """Load ongoing watchlist and old-seasons queue from local disk, settings, or env."""
+    """Load ongoing watchlist and old-seasons queue (WordPress live plan first, local/Vault fallback)."""
+    site_url, ingest_key = wp_publisher.resolve_wp_credentials()
+    if site_url and ingest_key:
+        try:
+            wp_plan = wp_publisher.fetch_auto_plan(site_url, ingest_key)
+            if isinstance(wp_plan, dict) and wp_plan.get("ok"):
+                return {
+                    "watchlist": list(wp_plan.get("watchlist") or []),
+                    "old_queue": list(wp_plan.get("old_queue") or []),
+                }
+        except Exception:
+            pass
+
     local = _read_json(AUTO_STATE_FILE, {})
     if isinstance(local, dict) and (local.get("watchlist") or local.get("old_queue")):
         return {
@@ -76,6 +88,32 @@ def load_queues() -> Dict[str, List[Dict[str, Any]]]:
     except Exception:
         pass
     return {"watchlist": watchlist, "old_queue": old_queue}
+
+
+def load_live_plan(log_cb: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+    """Fetch complete Monthly Plan (budget, limits, watchlist, old_queue) from WordPress or local fallback."""
+    site_url, ingest_key = wp_publisher.resolve_wp_credentials()
+    if site_url and ingest_key:
+        try:
+            plan = wp_publisher.fetch_auto_plan(site_url, ingest_key)
+            if isinstance(plan, dict) and plan.get("ok"):
+                return plan
+        except Exception as exc:
+            if log_cb:
+                log_cb(f"⚠️ تعذر سحب الخطة من ووردبريس ({exc}) — استخدام الطابور المحلي.")
+    q = load_queues()
+    return {
+        "ok": True,
+        "auto_enabled": True,
+        "monthly_budget_usd": 0.0,
+        "spent_this_month_usd": 0.0,
+        "remaining_budget_usd": 9999.0,
+        "max_vast_dph": 0.25,
+        "max_episodes_per_run": 12,
+        "extra_qualities": [720, 480],
+        "watchlist": q["watchlist"],
+        "old_queue": q["old_queue"],
+    }
 
 
 def save_queues(watchlist: List[Dict[str, Any]], old_queue: List[Dict[str, Any]], push_vault: bool = False) -> None:
@@ -263,6 +301,7 @@ def _process_video_files(
     poster_url: str,
     log_cb: Callable[[str], None],
     cleanup_after: bool = True,
+    allow_r2: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Run Mirai -> Gemini/DeepSeek -> NVENC burn -> Upload hosts -> Publish WordPress -> Cleanup."""
     import app as subber_app
@@ -338,7 +377,7 @@ def _process_video_files(
     r2_sk = (os.environ.get("R2_SECRET_ACCESS_KEY") or str(secrets.get("R2_SECRET_ACCESS_KEY") or "")).strip()
     r2_bkt = (os.environ.get("R2_BUCKET") or str(cfg.get("r2_bucket") or secrets.get("R2_BUCKET") or "")).strip()
     r2_pub = (os.environ.get("R2_PUBLIC_URL") or str(cfg.get("r2_public_url") or secrets.get("R2_PUBLIC_URL") or "")).strip()
-    enable_r2 = bool(r2_acct and r2_ak and r2_sk and r2_bkt and r2_pub)
+    enable_r2 = (allow_r2 is not False) and bool(r2_acct and r2_ak and r2_sk and r2_bkt and r2_pub)
 
     mp4_k = (os.environ.get("MP4UPLOAD_API_KEY") or str(secrets.get("MP4UPLOAD_API_KEY") or "")).strip()
     sw_k = (os.environ.get("STREAMWISH_API_KEY") or str(secrets.get("STREAMWISH_API_KEY") or "")).strip()
@@ -402,17 +441,55 @@ def _process_video_files(
     return {"uploaded": status_box.get("state"), "published": wp_res, "episodes_done": len(manifest)}
 
 
+def _estimate_session_gpu_rate(plan: Dict[str, Any]) -> float:
+    try:
+        import cost_tracker
+        _, rate = cost_tracker.detect_gpu_and_rate()
+        if rate and rate > 0:
+            return float(rate)
+    except Exception:
+        pass
+    return float(plan.get("max_vast_dph") or 0.20)
+
+
+def _budget_has_headroom(plan: Dict[str, Any], spent_now: float) -> bool:
+    cap = float(plan.get("monthly_budget_usd") or 0.0)
+    if cap <= 0.0:
+        return True
+    rem = float(plan.get("remaining_budget_usd") or 0.0) - spent_now
+    return rem > 0.05
+
+
 def run_once(
     max_episodes: int = 12,
     self_stop: bool = False,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
-    """Execute one full headless pass: Ongoing RSS episodes -> Pending Old-Seasons batch."""
+    """Execute one full headless pass: WP Plan + Budget Guard -> Ongoing RSS -> Old Seasons."""
+    import time as _time_mod
+
     log = log_cb or (lambda m: print(m, flush=True))
-    queues = load_queues()
-    watchlist = queues["watchlist"]
-    old_queue = queues["old_queue"]
+    plan = load_live_plan(log_cb=log)
+    if not plan.get("auto_enabled", True):
+        log("⏸️ الأتمتة متوقفة حالياً من لوحة ووردبريس.")
+        if self_stop:
+            _try_self_stop_vast(log)
+        return {"processed": 0, "reason": "disabled"}
+
+    session_spent = 0.0
+    if not _budget_has_headroom(plan, session_spent):
+        log("🛑 تم الوصول للحد الأقصى للميزانية الشهرية — إيقاف المعالجة لحماية رصيدك.")
+        if self_stop:
+            _try_self_stop_vast(log)
+        return {"processed": 0, "reason": "budget_exhausted"}
+
+    watchlist = list(plan.get("watchlist") or [])
+    old_queue = list(plan.get("old_queue") or [])
+    plan_quals = tuple(int(q) for q in (plan.get("extra_qualities") or [720, 480]) if int(q) in (720, 480))
+    eff_max_eps = min(int(max_episodes), max(1, int(plan.get("max_episodes_per_run") or max_episodes)))
     site_url, ingest_key = wp_publisher.resolve_wp_credentials()
+    hourly_rate = _estimate_session_gpu_rate(plan)
+    allow_r2_plan = bool(plan.get("enable_r2", False))
 
     processed_total = 0
 
@@ -421,32 +498,44 @@ def run_once(
     if pending_ongoing:
         log(f"🆕 تم العثور على {len(pending_ongoing)} حلقة جديدة جاهزة للمعالجة من Watchlist.")
     for item in pending_ongoing:
-        if processed_total >= max_episodes:
+        if processed_total >= eff_max_eps or not _budget_has_headroom(plan, session_spent):
             break
+        t0_item = _time_mod.monotonic()
         anime_title = item["anime_title"]
         season_num = item["season_number"]
         ep_num = item["episode_number"]
         cdir = Path(os.environ.get("RUNPOD_RAW_ROOT", "/workspace/raw_cache")) / "_auto" / re.sub(r"[^A-Za-z0-9._-]+", "_", anime_title) / f"s{season_num}_ep{ep_num}"
         cdir.mkdir(parents=True, exist_ok=True)
         log(f"⬇️ تحميل {anime_title} S{season_num:02d} EP{ep_num}...")
-        vids = media_ops.download_season_batch(item["source"], None, str(cdir), log_cb=log)
         res = _process_video_files(
-            vids=vids,
+            vids=media_ops.download_season_batch(item["source"], None, str(cdir), log_cb=log),
             anime_title=anime_title,
             season_number=season_num,
             status_slug=item["status"],
-            extra_qualities=item["extra_qualities"],
+            extra_qualities=item.get("extra_qualities") or plan_quals,
             anilist_id=item["anilist_id"],
             poster_url=item["poster_url"],
             log_cb=log,
             cleanup_after=True,
+            allow_r2=allow_r2_plan,
         )
-        processed_total += int(res.get("episodes_done", 1))
+        ep_done = int(res.get("episodes_done", 1))
+        processed_total += ep_done
+        delta_usd = round(((_time_mod.monotonic() - t0_item) / 3600.0) * hourly_rate, 4)
+        session_spent += delta_usd
+        try:
+            wp_publisher.report_auto_plan(
+                site_url, ingest_key,
+                spent_delta_usd=delta_usd,
+                event_log=f"نشر {anime_title} S{season_num:02d} EP{ep_num} تلقائياً (${delta_usd:.3f})",
+            )
+        except Exception:
+            pass
         shutil.rmtree(cdir, ignore_errors=True)
 
     # B) Old Seasons queue
     for job in old_queue:
-        if processed_total >= max_episodes:
+        if processed_total >= eff_max_eps or not _budget_has_headroom(plan, session_spent):
             break
         if str(job.get("state") or "pending") in ("done", "skipped"):
             continue
@@ -479,6 +568,7 @@ def run_once(
                 pass
 
         try:
+            t0_job = _time_mod.monotonic()
             raw_files = media_ops.list_torrent_files(src)
             t_files = [
                 (int(idx), str(rel), int(sz))
@@ -487,7 +577,7 @@ def run_once(
             ]
             t_files.sort(key=lambda t: media_ops.episode_sort_key(Path(t[1])))
             sel_indices: List[int] = []
-            batch_limit = min(int(job.get("batch_size") or 12), max(1, max_episodes - processed_total))
+            batch_limit = min(int(job.get("batch_size") or 12), max(1, eff_max_eps - processed_total))
             for idx_t, rel_t, _sz_t in t_files:
                 ep_n = media_ops.extract_episode_number(Path(rel_t).name)
                 if ep_n is not None and int(ep_n) in published_set:
@@ -499,6 +589,14 @@ def run_once(
             if not sel_indices and t_files:
                 job["state"] = "done"
                 save_queues(watchlist, old_queue, push_vault=True)
+                try:
+                    wp_publisher.report_auto_plan(
+                        site_url, ingest_key,
+                        old_queue_updates=[{"id": job.get("id"), "state": "done"}],
+                        event_log=f"اكتمل الموسم القديم {anime_title} S{season_num:02d}",
+                    )
+                except Exception:
+                    pass
                 log(f"✅ الموسم {anime_title} (S{season_num:02d}) مكتمل بالفعل على ووردبريس!")
                 continue
 
@@ -510,16 +608,17 @@ def run_once(
                 anime_title=anime_title,
                 season_number=season_num,
                 status_slug=str(job.get("status") or "completed"),
-                extra_qualities=tuple(int(q) for q in (job.get("extra_qualities") or [720, 480]) if int(q) in (720, 480)),
+                extra_qualities=tuple(int(q) for q in (job.get("extra_qualities") or plan_quals) if int(q) in (720, 480)),
                 anilist_id=str(job.get("anilist_id") or ""),
                 poster_url=str(job.get("poster_url") or ""),
                 log_cb=log,
                 cleanup_after=True,
+                allow_r2=allow_r2_plan,
             )
-            processed_total += int(res.get("episodes_done", len(vids)))
+            ep_done = int(res.get("episodes_done", len(vids)))
+            processed_total += ep_done
             shutil.rmtree(cdir, ignore_errors=True)
 
-            # Check if any torrent episodes still remain unprocessed
             remaining_eps = 0
             for idx_t, rel_t, _sz_t in t_files:
                 ep_n = media_ops.extract_episode_number(Path(rel_t).name)
@@ -527,16 +626,36 @@ def run_once(
                     remaining_eps += 1
             job["state"] = "pending" if remaining_eps > 0 else "done"
             save_queues(watchlist, old_queue, push_vault=True)
+
+            delta_usd = round(((_time_mod.monotonic() - t0_job) / 3600.0) * hourly_rate, 4)
+            session_spent += delta_usd
+            try:
+                wp_publisher.report_auto_plan(
+                    site_url, ingest_key,
+                    spent_delta_usd=delta_usd,
+                    old_queue_updates=[{"id": job.get("id"), "state": job["state"]}],
+                    event_log=f"معالجة {ep_done} حلقة من {anime_title} S{season_num:02d} (${delta_usd:.3f})",
+                )
+            except Exception:
+                pass
         except Exception as exc:
             job["state"] = "failed"
             job["last_error"] = str(exc)
             save_queues(watchlist, old_queue, push_vault=True)
+            try:
+                wp_publisher.report_auto_plan(
+                    site_url, ingest_key,
+                    old_queue_updates=[{"id": job.get("id"), "state": "failed"}],
+                    event_log=f"تعثر {anime_title}: {str(exc)[:100]}",
+                )
+            except Exception:
+                pass
             log(f"❌ فشل معالجة موسم قديم ({anime_title}): {exc}")
 
     if self_stop:
         _try_self_stop_vast(log)
 
-    return {"processed": processed_total}
+    return {"processed": processed_total, "spent_usd": round(session_spent, 4)}
 
 
 def _try_self_stop_vast(log_cb: Callable[[str], None]) -> None:

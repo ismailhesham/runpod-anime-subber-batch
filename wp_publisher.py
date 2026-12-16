@@ -159,6 +159,38 @@ def check_wp_status(
     return _wp_request(url, ingest_key.strip(), method="GET")
 
 
+def fetch_auto_plan(
+    site_url: str = "",
+    ingest_key: str = "",
+) -> Dict[str, Any]:
+    """Pull live Monthly Budget, Ongoing Watchlist & Old Queue from `/wp-json/animerza/v1/auto-plan`."""
+    base, key = resolve_wp_credentials(site_url, ingest_key)
+    if not base or not key:
+        return {}
+    url = f"{base}/wp-json/animerza/v1/auto-plan"
+    return _wp_request(url, key, method="GET")
+
+
+def report_auto_plan(
+    site_url: str = "",
+    ingest_key: str = "",
+    spent_delta_usd: float = 0.0,
+    old_queue_updates: Optional[List[Dict[str, Any]]] = None,
+    event_log: str = "",
+) -> Dict[str, Any]:
+    """Report spend delta, completed old-season job states, and activity log back to WordPress."""
+    base, key = resolve_wp_credentials(site_url, ingest_key)
+    if not base or not key:
+        return {}
+    payload: Dict[str, Any] = {"spent_delta_usd": round(max(0.0, float(spent_delta_usd)), 4)}
+    if old_queue_updates:
+        payload["old_queue_updates"] = old_queue_updates
+    if event_log.strip():
+        payload["event_log"] = event_log.strip()
+    url = f"{base}/wp-json/animerza/v1/auto-plan/report"
+    return _wp_request(url, key, method="POST", payload=payload)
+
+
 def publish_episode_to_wp(
     site_url: str,
     ingest_key: str,
