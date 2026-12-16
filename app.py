@@ -484,9 +484,9 @@ def load_settings() -> Dict:
         "extra_480p": True,
         "disable_api_handoff": True,
         "codec": "h264_nvenc",
-        "preset": "p5",
+        "preset": "p6",
         "x265_preset": "slow",
-        "cq": 23,
+        "cq": 18,
         "audio_bitrate": "copy",
         "concurrency": 10,
         "upload_concurrency": 5,
@@ -2178,6 +2178,7 @@ def step_batch_process(
                                 logo_position=logo_position,
                                 logo_opacity=float(logo_opacity),
                                 logo_scale=float(logo_scale),
+                                cq=int(cq or 18),
                                 log_cb=push,
                                 progress_cb=_burn_prog,
                             )
@@ -2210,8 +2211,8 @@ def step_batch_process(
                                 str(_vp),
                                 target_height=_th,
                                 codec="h264_nvenc",
-                                cq=23,
-                                preset="p6",
+                                cq=max(19, int(cq or 18) + 1),
+                                preset=preset,
                                 x265_preset="slow",
                                 audio_bitrate="copy",
                                 log_cb=push,
@@ -2369,6 +2370,7 @@ def step_batch_process(
                         logo_position=logo_position,
                         logo_opacity=float(logo_opacity),
                         logo_scale=float(logo_scale),
+                        cq=int(cq or 18),
                         badge=f"BURN [{ep_label} {gi}/{total}]",
                         title=f"حرق الحلقة {gi} من {total} ({codec})...",
                         accepts_progress_cb=True,
@@ -2399,8 +2401,8 @@ def step_batch_process(
                         str(_vp),
                         target_height=_th,
                         codec="h264_nvenc",
-                        cq=23,
-                        preset="p6",
+                        cq=max(19, int(cq or 18) + 1),
+                        preset=preset,
                         x265_preset="slow",
                         audio_bitrate="copy",
                         badge=f"QUALITY · {_th}p [{ep_label} {gi}/{total}]",
@@ -4595,11 +4597,20 @@ def _build_clear_flow(cfg, demo=None):
                 )
             provider.change(_on_provider_change, [provider, model, base], [model, base], queue=False)
             codec = gr.State("h264_nvenc")  # الكوديك ثابت: H.264 بكرت الشاشة
-            cq = gr.State(23)  # CQ للجودات الإضافية (720p/480p) بس
+            cq = gr.Dropdown(
+                [
+                    ("💎 أقصى جودة حادة (CQ 18 — مقترح للأنمي)", 18),
+                    ("🔥 فائقة قريبة من الخام (CQ 16 — حجم أكبر)", 16),
+                    ("⚖️ متوازن وممتاز (CQ 20)", 20),
+                    ("📦 اقتصادي (CQ 22)", 22),
+                ],
+                value=(int(cfg.get("cq", 18) or 18) if int(cfg.get("cq", 18) or 18) in (16, 18, 20, 22) else 18),
+                label="🎯 جودة الحرق الحقيقية (CQ — الأقل رقم = أوضح صورة)",
+            )
             logo_position = gr.Dropdown([("أعلى اليمين","top-right"),("أعلى الشمال","top-left"),("أسفل اليمين","bottom-right"),("أسفل الشمال","bottom-left")],value=cfg.get("logo_position","top-right"),label="مكان اللوجو")
         with gr.Row():
             concurrency = gr.Slider(1, 24, value=min(24, max(1, int(cfg.get("concurrency", 10)))), step=1, label="⚡ عدد الحلقات المتزامنة مع بعض (مقترح 10 — وحتى 24)")
-            nvenc_preset = gr.Dropdown([("⚖️ متوازن وجودة عالية (p5 - موصى به)", "p5"), ("🚀 سريع جداً (p4)", "p4"), ("💎 بطيء / أقصى جودة وضغط (p7)", "p7")], value=(cfg.get("preset", "p5") if cfg.get("preset") in ("p4","p5","p7") else "p5"), label="سرعة وجودة كرت الشاشة (NVENC)")
+            nvenc_preset = gr.Dropdown([("💎 جودة ممتازة وسرعة عالية (p6 - موصى به)", "p6"), ("⚖️ متوازن سريع (p5)", "p5"), ("🚀 سريع جداً (p4)", "p4"), ("🏆 أقصى ضغط ودقة (p7)", "p7")], value=(cfg.get("preset", "p6") if cfg.get("preset") in ("p4","p5","p6","p7") else "p6"), label="سرعة وجودة كرت الشاشة (NVENC)")
             sub_offset_sec = gr.Number(value=0.0, step=0.25, label="⏱️ إزاحة إضافية للترجمة بالثواني (-2 لو متأخرة · 0 = ضبط تلقائي)")
         gr.Markdown("**إخراج جودات إضافية تلقائياً (بعد انتهاء حرق النسخة الـ 1080p):**")
         with gr.Row():
