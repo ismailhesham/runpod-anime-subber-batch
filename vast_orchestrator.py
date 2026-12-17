@@ -213,11 +213,7 @@ def check_pending_work(log_cb: Optional[Callable[[str], None]] = None, mode: str
 
     ongoing = auto_queue.find_pending_ongoing_releases(watchlist, site_url, ingest_key, log_cb=log_cb) if single_on else []
     old_pending = (
-        [
-            j for j in old_queue
-            if str(j.get("state") or "pending") in ("pending", "in_progress")
-            and str(j.get("source_link") or "").strip()
-        ]
+        [j for j in old_queue if auto_queue._is_old_job_due_today(j)]
         if batch_on
         else []
     )
@@ -234,7 +230,7 @@ def check_pending_work(log_cb: Optional[Callable[[str], None]] = None, mode: str
 
 def orchestrate_once(
     max_dph: float = 0.25,
-    max_episodes: int = 12,
+    max_episodes: int = 60,
     dry_run: bool = False,
     log_cb: Optional[Callable[[str], None]] = None,
     mode: str = "both",
@@ -313,7 +309,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="External Zero-Idle Vast.ai Watchdog for Animerza")
     parser.add_argument("--once", action="store_true", help="Check work once and launch Vast.ai if needed")
     parser.add_argument("--max-dph", type=float, default=0.25, help="Max $/hr for Vast.ai GPU offer")
-    parser.add_argument("--max-episodes", type=int, default=12, help="Max episodes per GPU wake session")
+    parser.add_argument("--max-episodes", type=int, default=60, help="Max episodes per GPU wake session")
     parser.add_argument("--dry-run", action="store_true", help="Inspect queues/RSS without renting GPU")
     parser.add_argument("--mode", choices=("single", "batch", "both"), default="both", help="Scope: single, batch, or both")
     args = parser.parse_args()

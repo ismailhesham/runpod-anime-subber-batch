@@ -14,7 +14,7 @@ import auto_queue
 
 
 def run_batch_once(
-    max_episodes: int = 12,
+    max_episodes: int = 60,
     self_stop: bool = False,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:

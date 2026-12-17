@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Animerza Single-Episode App (أداة الحلقات المفردة فقط):
 - مصدر الحلقة: بحث Nyaa (إنجليزي فقط بدون RAW + مطابقة الموسم)، أو رابط ماجنت/تورنت، أو رفع ملف حلقة
-- الترجمة: ميراي أولاً ← ثم Gemini (مفاتيح متعددة) ← DeepSeek بالستايل المطور
+- الترجمة: ميراي أولاً ← ثم DeepSeek API فقط بالستايل المطور (من غير RAW)
 - الجودة: NVENC CQ 18 + High profile + Lanczos + جودات إضافية 720p/480p + نشر مباشر لووردبريس
 """
 
@@ -30,8 +30,6 @@ def _run_single_ui(
     cq_val: int,
     extra_720: bool,
     extra_480: bool,
-    provider: str,
-    gemini_key: str,
     deepseek_key: str,
     wp_url: str,
     wp_key: str,
@@ -58,7 +56,7 @@ def _run_single_ui(
 
     ui_shared.apply_runtime_keys(
         wp_url=wp_url, wp_key=wp_key, mp4_key=mp4_key, sw_key=sw_key, px_key=px_key,
-        gemini_key=gemini_key, deepseek_key=deepseek_key,
+        deepseek_key=deepseek_key,
         r2_acct=r2_acct, r2_ak=r2_ak, r2_sk=r2_sk, r2_bkt=r2_bkt, r2_pub=r2_pub,
     )
 
@@ -121,8 +119,8 @@ def _run_single_ui(
             mirai_only=False,
             cq=int(cq_val or 18),
             preset="p6",
-            provider_override=provider,
-            api_key_override=(deepseek_key if provider == "deepseek" else gemini_key),
+            provider_override="deepseek",
+            api_key_override=deepseek_key,
         )
         log("✅ تمت المعالجة والرفع والنشر بنجاح!")
         yield "\n".join(logs), str(res.get("bulk_text") or ""), list(res.get("files") or [])
@@ -136,7 +134,7 @@ def _run_single_ui(
 
 def build_single_ui() -> gr.Blocks:
     with gr.Blocks(title="Animerza Single Episode Subber", theme=gr.themes.Soft()) as demo:
-        gr.Markdown("# 🎬 أداة الحلقات المفردة — Animerza Single\n**مخصصة للحلقات الأسبوعية فقط:** ميراي أولاً ← ثم ترجمة AI ذكية (من غير RAW) ← حرق جودة CQ 18 ← نشر على موقعك وتليجرام.")
+        gr.Markdown("# 🎬 أداة الحلقات المفردة — Animerza Single\n**مخصصة للحلقات الأسبوعية فقط:** ميراي أولاً ← ثم **DeepSeek API فقط** (بدون RAW) ← حرق جودة CQ 18 ← نشر على موقعك وتليجرام.")
         with gr.Row():
             anime_title = gr.Textbox(label="📺 اسم الأنمي (كما يظهر في موقعك)", placeholder="Black Clover 2nd Season", scale=3)
             season_num = gr.Number(value=1, precision=0, minimum=1, label="الموسم", scale=1)
@@ -166,7 +164,7 @@ def build_single_ui() -> gr.Blocks:
             inputs=[
                 src_mode, anime_title, season_num, episode_num, nyaa_query, torrent_link, local_video,
                 cq_val, extra_720, extra_480,
-                conn["provider"], conn["gemini_key"], conn["deepseek_key"],
+                conn["deepseek_key"],
                 conn["wp_url"], conn["wp_key"], conn["mp4_key"], conn["sw_key"], conn["px_key"],
                 conn["enable_r2"], conn["cleanup"],
                 conn["r2_acct"], conn["r2_ak"], conn["r2_sk"], conn["r2_bkt"], conn["r2_pub"],

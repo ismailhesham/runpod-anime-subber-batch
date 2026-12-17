@@ -13,7 +13,7 @@ on:
       max_episodes:
         description: "Max episodes per wake session"
         required: false
-        default: "12"
+        default: "60"
       dry_run:
         description: "Dry run (do not rent GPU)"
         required: false
@@ -42,6 +42,6 @@ jobs:
           WP_INGEST_KEY: ${{ secrets.WP_INGEST_KEY }}
         run: |
           DPH="${{ inputs.max_dph || '0.25' }}"
-          MAX_EP="${{ inputs.max_episodes || '12' }}"
+          MAX_EP="${{ inputs.max_episodes || '60' }}"
           DRY="${{ inputs.dry_run == true && '--dry-run' || '' }}"
           python3 vast_orchestrator.py --once --max-dph "$DPH" --max-episodes "$MAX_EP" $DRY

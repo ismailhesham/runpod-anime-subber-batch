@@ -57,15 +57,12 @@ def build_common_connections(include_ai: bool = True) -> Dict[str, gr.components
     out: Dict[str, gr.components.Component] = {}
 
     if include_ai:
-        with gr.Accordion("🤖 مفاتيح الترجمة الذكية (لو مش موجودة على ميراي)", open=False):
-            out["provider"] = gr.Radio(
-                [("Gemini (الأول — يدعم عدة مفاتيح مفصولة بفاصلة)", "gemini"), ("DeepSeek (احتياطي رخيص)", "deepseek")],
-                value="gemini" if os.environ.get("GEMINI_API_KEY") or not os.environ.get("DEEPSEEK_API_KEY") else "deepseek",
-                label="المزود الأساسي للترجمة",
+        with gr.Accordion("🤖 مفتاح DeepSeek API (للحلقات المفردة غير الموجودة على ميراي)", open=False):
+            out["deepseek_key"] = gr.Textbox(
+                value=os.environ.get("DEEPSEEK_API_KEY", ""),
+                type="password",
+                label="DeepSeek API Key (يُستخدم DeepSeek فقط في المفرد بعد ميراي)",
             )
-            with gr.Row():
-                out["gemini_key"] = gr.Textbox(value=os.environ.get("GEMINI_API_KEY", ""), type="password", label="Gemini API Key(s) — افصل بفاصلة لعدة مفاتيح")
-                out["deepseek_key"] = gr.Textbox(value=os.environ.get("DEEPSEEK_API_KEY", ""), type="password", label="DeepSeek API Key")
 
     with gr.Accordion("☁️ سيرفرات الرفع + الربط المباشر مع ووردبريس", open=False):
         with gr.Row():

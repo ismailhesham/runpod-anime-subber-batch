@@ -439,14 +439,9 @@ def _resolve_runtime_secrets_and_settings() -> Tuple[Dict[str, Any], Dict[str, A
 
 
 def _pick_translation_config(secrets: Dict[str, Any]) -> Tuple[str, str, str, str]:
-    """Return (provider_ui_label, api_key, model_name, base_url) prioritizing Gemini -> DeepSeek."""
-    gemini_key = (os.environ.get("GEMINI_API_KEY") or str(secrets.get("GEMINI_API_KEY") or "")).strip()
+    """Return DeepSeek-only translation config for Single-Episode runs (Mirai first -> DeepSeek fallback)."""
     deepseek_key = (os.environ.get("DEEPSEEK_API_KEY") or str(secrets.get("DEEPSEEK_API_KEY") or "")).strip()
-    if gemini_key:
-        return "Gemini (AI Studio)", gemini_key, "gemini-4-hydrogen", ""
-    if deepseek_key:
-        return "DeepSeek (الأسرع + أرخص)", deepseek_key, "deepseek-flash", "https://api.deepseek.com"
-    return "Gemini (AI Studio)", "", "gemini-4-hydrogen", ""
+    return "DeepSeek (الأسرع + أرخص)", deepseek_key, "deepseek-chat", "https://api.deepseek.com"
 
 
 def _process_video_files(
@@ -474,17 +469,17 @@ def _process_video_files(
     if mirai_only:
         provider_label, api_key, llm_model, base_url = "Mirai Only (بدون API)", "", "", ""
     elif (provider_override or "").strip() or (api_key_override or "").strip():
-        p_low = (provider_override or "").lower()
-        if "deepseek" in p_low:
-            provider_label = "DeepSeek (الأسرع + أرخص)"
-            api_key = (api_key_override or os.environ.get("DEEPSEEK_API_KEY") or str(secrets.get("DEEPSEEK_API_KEY") or "")).strip()
-            llm_model = "deepseek-flash"
-            base_url = "https://api.deepseek.com"
-        else:
+        p_low = (provider_override or "deepseek").lower()
+        if "gemini" in p_low:
             provider_label = "Gemini (AI Studio)"
             api_key = (api_key_override or os.environ.get("GEMINI_API_KEY") or str(secrets.get("GEMINI_API_KEY") or "")).strip()
             llm_model = "gemini-4-hydrogen"
             base_url = ""
+        else:
+            provider_label = "DeepSeek (الأسرع + أرخص)"
+            api_key = (api_key_override or os.environ.get("DEEPSEEK_API_KEY") or str(secrets.get("DEEPSEEK_API_KEY") or "")).strip()
+            llm_model = "deepseek-chat"
+            base_url = "https://api.deepseek.com"
     else:
         provider_label, api_key, llm_model, base_url = _pick_translation_config(secrets)
 
@@ -511,22 +506,36 @@ def _process_video_files(
 
     import subtitles_ai as _sai_mod
     verified_manifest: List[Dict[str, Any]] = []
+    skipped_eps: List[int] = []
     for item_m in manifest:
         ch_m = choices.get(item_m["path"], {})
         if ch_m.get("source_kind") == "mirai" and ch_m.get("subtitle"):
             verified_manifest.append(item_m)
             continue
+        ep_skip_n = media_ops.extract_episode_number(item_m["name"])
         if mirai_only:
             log_cb(f"🕊️ تخطي {item_m['name']} (وضع المجمّع ميراي فقط $0 API): لا توجد ترجمة عربية متاحة على ميراي.")
+            if ep_skip_n is not None:
+                skipped_eps.append(int(ep_skip_n))
             continue
         if _sai_mod.probe_embedded_subtitles(item_m["path"], english_required=True) is not None:
             verified_manifest.append(item_m)
         else:
             log_cb(f"🚫 تم رفض {item_m['name']}: ملف خام (RAW) بدون ترجمة إنجليزي مدمجة ولا ترجمة على ميراي.")
+            if ep_skip_n is not None:
+                skipped_eps.append(int(ep_skip_n))
 
     if not verified_manifest:
         if mirai_only:
-            raise RuntimeError(f"🕊️ لا توجد ترجمات على ميراي لحلقات {anime_title} المحددة (تم منع استهلاك API).")
+            log_cb(f"🕊️ لا توجد ترجمات على ميراي لحلقات {anime_title} المحددة في هذه الدفعة — حفظ المتخطى وتخطي دون API.")
+            return {
+                "uploaded": None,
+                "published": [],
+                "episodes_done": 0,
+                "skipped_episodes": sorted(set(skipped_eps)),
+                "bulk_text": "",
+                "files": [],
+            }
         raise RuntimeError(f"🚫 جميع الملفات المحددة لـ {anime_title} خام (RAW) بدون ترجمة إنجليزي مدمجة — تم إيقاف المعالجة.")
     manifest = verified_manifest
 
@@ -642,6 +651,7 @@ def _process_video_files(
         "uploaded": status_box.get("state"),
         "published": wp_res,
         "episodes_done": len(manifest),
+        "skipped_episodes": sorted(set(skipped_eps)),
         "bulk_text": bulk_text,
         "files": out_files,
     }
@@ -666,8 +676,27 @@ def _budget_has_headroom(plan: Dict[str, Any], spent_now: float) -> bool:
     return rem > 0.05
 
 
+def _today_str() -> str:
+    import time as _t
+    return _t.strftime("%Y-%m-%d")
+
+
+def _is_old_job_due_today(job: Dict[str, Any], today: Optional[str] = None) -> bool:
+    """Return True if an old-season torrent job is active and hasn't already completed today's daily quota."""
+    if str(job.get("state") or "pending") not in ("pending", "in_progress"):
+        return False
+    if not str(job.get("source_link") or "").strip():
+        return False
+    once_daily = bool(job.get("once_per_day", True))
+    last_d = str(job.get("last_run_date") or "").strip()
+    cur_d = today or _today_str()
+    if once_daily and last_d == cur_d:
+        return False
+    return True
+
+
 def run_once(
-    max_episodes: int = 12,
+    max_episodes: int = 60,
     self_stop: bool = False,
     log_cb: Optional[Callable[[str], None]] = None,
     mode: str = "both",
@@ -771,7 +800,8 @@ def run_once(
             pass
         shutil.rmtree(cdir, ignore_errors=True)
 
-    # B) Old Seasons queue (Batch Worker — Mirai-only by default, $0 API)
+    # B) Old Seasons queue (Batch Worker — Mirai-only by default, $0 API, daily per-job quota)
+    today_s = _today_str()
     for job in (old_queue if batch_on else []):
         if processed_total >= eff_max_eps or not _budget_has_headroom(plan, session_spent):
             break
@@ -784,11 +814,19 @@ def run_once(
             job["state"] = "failed"
             save_queues(watchlist, old_queue, push_vault=True)
             continue
+        if not _is_old_job_due_today(job, today=today_s):
+            log(f"⏭️ {anime_title} (S{season_num:02d}) استوفى حصته اليومية بالفعل ({today_s}) — يكمل غداً من نفس رابط التورنت.")
+            continue
 
         job["state"] = "in_progress"
         save_queues(watchlist, old_queue, push_vault=True)
 
         published_set = set()
+        for sk_ep in (job.get("skipped_episodes") or []):
+            try:
+                published_set.add(int(sk_ep))
+            except Exception:
+                pass
         if site_url and ingest_key:
             try:
                 st = wp_publisher.check_wp_status(
@@ -802,7 +840,7 @@ def run_once(
                         published_set.add(int(p_ep))
                     except Exception:
                         pass
-            except Exception:
+            except Exception as exc:
                 pass
 
         try:
@@ -855,6 +893,11 @@ def run_once(
                 mirai_only=batch_mirai_only,
             )
             ep_done = int(res.get("episodes_done", len(vids)))
+            newly_skipped = [int(x) for x in (res.get("skipped_episodes") or [])]
+            if newly_skipped:
+                merged_sk = sorted(set(int(x) for x in (job.get("skipped_episodes") or [])) | set(newly_skipped))
+                job["skipped_episodes"] = merged_sk
+                published_set.update(newly_skipped)
             processed_total += ep_done
             shutil.rmtree(cdir, ignore_errors=True)
 
@@ -864,6 +907,7 @@ def run_once(
                 if idx_t not in sel_indices and (ep_n is None or int(ep_n) not in published_set):
                     remaining_eps += 1
             job["state"] = "pending" if remaining_eps > 0 else "done"
+            job["last_run_date"] = today_s
             save_queues(watchlist, old_queue, push_vault=True)
 
             delta_usd = round(((_time_mod.monotonic() - t0_job) / 3600.0) * hourly_rate, 4)
@@ -872,8 +916,13 @@ def run_once(
                 wp_publisher.report_auto_plan(
                     site_url, ingest_key,
                     spent_delta_usd=delta_usd,
-                    old_queue_updates=[{"id": job.get("id"), "state": job["state"]}],
-                    event_log=f"معالجة {ep_done} حلقة من {anime_title} S{season_num:02d} (${delta_usd:.3f})",
+                    old_queue_updates=[{
+                        "id": job.get("id"),
+                        "state": job["state"],
+                        "last_run_date": today_s,
+                        "skipped_episodes": newly_skipped,
+                    }],
+                    event_log=f"دفعة {anime_title} S{season_num:02d}: نشر {ep_done} حلقة (متبقي ~{remaining_eps} · ${delta_usd:.3f})",
                 )
             except Exception:
                 pass
@@ -918,7 +967,7 @@ def _try_self_stop_vast(log_cb: Callable[[str], None]) -> None:
 def main(default_mode: str = "both") -> int:
     parser = argparse.ArgumentParser(description="Animerza Automated Episode & Season Queue Worker")
     parser.add_argument("--once", action="store_true", help="Run one pass and exit")
-    parser.add_argument("--max-episodes", type=int, default=12, help="Max episodes to process in one GPU wake session")
+    parser.add_argument("--max-episodes", type=int, default=60, help="Max episodes to process in one GPU wake session")
     parser.add_argument("--self-stop", action="store_true", help="Stop/destroy current Vast.ai instance when done")
     parser.add_argument("--mode", choices=("single", "batch", "both"), default=default_mode, help="Worker mode: single (Nyaa+AI), batch (Old Seasons Mirai-only), or both")
     args = parser.parse_args()

@@ -133,7 +133,7 @@ def build_batch_ui() -> gr.Blocks:
         with gr.Row():
             anime_title = gr.Textbox(label="📺 اسم الأنمي الرسمي", placeholder="Death Note", scale=3)
             season_num = gr.Number(value=1, precision=0, minimum=1, label="الموسم", scale=1)
-            batch_limit = gr.Slider(1, 35, value=12, step=1, label="عدد الحلقات في الجلسة", scale=2)
+            batch_limit = gr.Slider(1, 60, value=12, step=1, label="عدد الحلقات في الجلسة", scale=2)
         torrent_link = gr.Textbox(label="🧲 رابط ماجنت / تورنت الموسم الكامل (لا يبحث في Nyaa)", placeholder="magnet:?xt=urn:btih:...")
         with gr.Row():
             mirai_only = gr.Checkbox(value=True, label="🕊️ ميراي فقط ($0 API — يرفض أي حلقة غير متوفرة على ميراي)")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standalone Single-Episode Ongoing Worker (Animerza):
 - Monitors Nyaa RSS (`watchlist`) with strict season matching & No-RAW enforcement
-- Subtitle chain: Mirai human subs -> Embedded English sub -> Gemini (multi-key) -> DeepSeek
+- Subtitle chain: Mirai human subs -> Embedded English sub -> DeepSeek API only (deepseek-chat)
 - Burns with NVENC CQ 18 + High profile, uploads to configured mirrors, publishes to WordPress
 """
 
