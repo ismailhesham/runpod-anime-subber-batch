@@ -159,12 +159,15 @@ def best_match(
     video_name: str = "",
     season_hint: str = "",
     season_aliases: Optional[List[str]] = None,
+    base_aliases: Optional[List[str]] = None,
 ) -> Optional[Dict[str, str]]:
     """Pick the exact season (by season number OR special arc name) from Mirai's search results."""
     if not hits:
         return None
-    n = _norm(name)
-    n_base = _strip_season_tokens(name)
+    all_names = [x.strip() for x in [name, *(base_aliases or [])] if str(x or "").strip()]
+    norm_pairs = [(_norm(nm), _strip_season_tokens(nm)) for nm in all_names]
+    n = norm_pairs[0][0] if norm_pairs else _norm(name)
+    n_base = norm_pairs[0][1] if norm_pairs else _strip_season_tokens(name)
     wanted_season = _extract_season_num(season_hint) or _extract_season_num(name) or _extract_season_num(video_name)
     arc_phrases, arc_tokens = _arc_tokens_from_hints(name, season_hint, season_aliases)
     has_named_arc = bool(arc_phrases or arc_tokens)
@@ -181,15 +184,19 @@ def best_match(
         h_special = bool(re.search(r"\b(ova|oad|special|movie|recap|film)\b", ht, re.I))
         h_toks = set(re.findall(r"[a-z0-9]{3,}", f"{ht} {hs}".lower()))
 
-        # Base name match (or direct arc-phrase match when Mirai drops the root prefix, e.g. English/Romaji split)
+        # Base name match across ALL Romaji/English/Synonym aliases + arc phrase match
         arc_phrase_hit = any(p in hn or p in hs_n for p in arc_phrases)
         arc_tok_hits = len(arc_tokens & h_toks) if arc_tokens else 0
-        base_ok = bool(
-            hn == n or hs_n == n or (n and n in hn)
-            or (n_base and n_base == hn_base)
-            or (n_base and len(n_base) >= 4 and n_base in hn_base)
-            or arc_phrase_hit
-        )
+        alias_exact = False
+        alias_base_ok = False
+        for a_norm, a_base in norm_pairs:
+            if hn == a_norm or hs_n == a_norm or (a_norm and a_norm in hn):
+                alias_exact = True
+                alias_base_ok = True
+                break
+            if (a_base and a_base == hn_base) or (a_base and len(a_base) >= 4 and (a_base in hn_base or hn_base in a_base)):
+                alias_base_ok = True
+        base_ok = bool(alias_base_ok or arc_phrase_hit)
         if not base_ok:
             continue
 
@@ -210,7 +217,7 @@ def best_match(
         else:
             season_pen = 0 if (h_season in (None, 1)) else 4
 
-        exact_tier = 0 if (hn == n or hs_n == n) else (1 if hn_base == n_base else 2)
+        exact_tier = 0 if alias_exact else (1 if any(ab and ab == hn_base for _, ab in norm_pairs) else 2)
         special_pen = 0 if (h_special == want_special) else 6
         scored.append((arc_pen, season_pen, special_pen, exact_tier, len(ht), h))
 
@@ -515,18 +522,24 @@ def fetch_subtitle(
     """Search Mirai ONLY by base anime name, then pick the matching season (number or named arc) and extract episode.
     Never raises on 'not found' or a network hiccup: the caller then falls back to the AI translation."""
     packs_cache = packs_cache if packs_cache is not None else {}
+    forced_slug = (forced_slug or "").strip()
+    if forced_slug.startswith("http"):
+        m_sl = re.search(r"/subtitle/([^/?#]+)", forced_slug)
+        if m_sl:
+            forced_slug = m_sl.group(1)
     wanted_season = _extract_season_num(season_hint) or _extract_season_num(video_name) or _extract_season_num(anime_name)
     cache_key = f"{forced_slug}|{anime_name}|{season_hint}|s{wanted_season or ''}"
     try:
         if cache_key not in packs_cache:
-            if forced_slug.strip():
-                hit = {"title": season_hint or anime_name, "slug": forced_slug.strip()}
+            if forced_slug:
+                hit = {"title": season_hint or anime_name, "slug": forced_slug}
             else:
                 queries = [anime_name, *(base_aliases or [])]
                 hits = search_anime_multi(queries, limit=20)
                 hit = best_match(
                     anime_name, hits, video_name=video_name,
                     season_hint=season_hint, season_aliases=season_aliases,
+                    base_aliases=base_aliases,
                 )
             if not hit:
                 packs_cache[cache_key] = (None, [])

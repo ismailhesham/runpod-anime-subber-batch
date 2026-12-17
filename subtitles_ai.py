@@ -79,7 +79,7 @@ REAL_FAMILY_ALIAS = {
     "FF Dusha": "FF Dusha Arabic",
 }
 
-STYLE_PROFILE_VERSION = 5
+STYLE_PROFILE_VERSION = 7
 
 DEFAULT_CELESTIAL_PROFILE = {
     "profile_version": STYLE_PROFILE_VERSION,
@@ -93,8 +93,8 @@ DEFAULT_CELESTIAL_PROFILE = {
         "الألقاب اليابانية تُحفظ بشرطة ملتصقة بالاسم: -سان، -ساما، -تشان، -كن، -دونو، -سينباي، -سينسي، والنداء بـ يا",
         "الألقاب والكنى الساخرة والمركبة (Portmanteaus مثل Baka-Asta ← غبيستا): صُغْها بلفظ عربي مدموج خفيف الظل يحمل نفس الإيقاع لا بترجمة حرفية مفككة",
         "التشكيل انتقائي وظيفي: تنوين النصب (حقًا، مهلًا، حتمًا) وتشكيل الضمائر للتفريق (أنتَ/أنتِ، لكَ/لكِ) وحافظ على تذكير وتأنيث المتكلم والمخاطب حسب السياق",
-        "الشتائم والتعبيرات الانفعالية بأسلوب المترجم: أيها الوغد، أيها الوضيع، أيها اللعين، أيها الأحمق، تبًا، سحقًا",
-        "تجنب الحشو المترجم حرفياً مثل (كما تعلم، في الواقع، يا إلهي، هل أنت جاد) واستبدله بتعبيرات أنمي فصيحة موجزة ومشحونة عاطفياً",
+        "الشتائم والتعبيرات الانفعالية بأسلوب المترجم: أيها الوغد، أيها الوضيع، أيها الأحمق، تبًا، سحقًا",
+        "تجنب الحشو المترجم حرفياً مثل (كما تعلم، في الواقع، هل أنت جاد) واستبدله بتعبيرات أنمي فصيحة موجزة ومشحونة عاطفياً",
         "حرف چ لصوت j الياباني، وحرف ڤ لصوت v في الأسماء والمصطلحات",
         "مصطلحات العالم الخيالي الخاصة تُكتب بنطقها مع ال التعريف، والمفاهيم الوصفية ذات المعنى تُترجم فصيحاً",
     ],
@@ -115,7 +115,7 @@ DEFAULT_CELESTIAL_PROFILE = {
         "No way!": "مستحيل! / لا يُعقل! (لا: لا طريق)",
         "Piece of cake": "أمر هيّن / أسهل من شربة ماء",
         "I'm counting on you": "أعوّل عليك / أملي معقود عليك",
-        "What on earth...?": "بحق الجحيم ما...؟ / ما الذي...؟",
+        "What on earth...?": "ما الذي...؟ / ماذا دهاك...؟",
         "Take care of him/them": "تولَّ أمره / اقضِ عليه (في القتال) أو اعتنِ به (في السياق الهادئ)",
         "That reminds me": "على ذكر هذا / بالمناسبة",
         "Easier said than done": "القول أسهل من الفعل",
@@ -1602,6 +1602,157 @@ def translate_entries(
     return translations
 
 
+DISCLAIMER_BANNER_AR = (
+    "تنويه: ما قد يرد في الحلقة من ألفاظ أو مشاهد شركية مجرد خيال،"
+    "\\Nونبرأ إلى الله منها ولا نعتقد بها."
+)
+
+
+def _resolve_site_brand() -> Tuple[str, str]:
+    """Return (domain_label, arabic_name) for the burned-in site watermark tag."""
+    domain = (os.environ.get("SITE_BRAND_DOMAIN") or "").strip()
+    ar_name = (os.environ.get("SITE_BRAND_AR") or "").strip()
+    wp_url = (os.environ.get("WP_SITE_URL") or "").strip()
+
+    if not (domain and ar_name):
+        sec_path = Path(os.environ.get("RUNPOD_SECRETS_FILE", "/workspace/subber_secrets.json"))
+        for cand in (sec_path, BASE_DIR / "subber_secrets.json"):
+            if cand.is_file():
+                try:
+                    data = json.loads(cand.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        domain = domain or str(data.get("SITE_BRAND_DOMAIN") or "").strip()
+                        ar_name = ar_name or str(data.get("SITE_BRAND_AR") or "").strip()
+                        wp_url = wp_url or str(data.get("WP_SITE_URL") or "").strip()
+                        break
+                except Exception:
+                    pass
+
+    if not domain and wp_url:
+        try:
+            from urllib.parse import urlparse
+            host = (urlparse(wp_url).hostname or "").strip().lower()
+            if host.startswith("www."):
+                host = host[4:]
+            if host and not host.endswith(".local") and host != "localhost" and not re.match(r"^\d+(?:\.\d+){3}$", host):
+                domain = host[:1].upper() + host[1:] if host.islower() else host
+        except Exception:
+            pass
+
+    return (domain or "Animerzaa.com"), (ar_name or "أنيميرزا")
+
+
+def _interval_overlaps(start_ms: int, end_ms: int, intervals: List[Tuple[int, int]], pad_ms: int = 350) -> bool:
+    for s, e in intervals:
+        if min(end_ms + pad_ms, e) > max(start_ms - pad_ms, s):
+            return True
+    return False
+
+
+def _compute_site_tag_windows_ms(
+    entries: List[SubEntry],
+    avoid_start_ms: int,
+    avoid_end_ms: int,
+    duration_ms: int = 7000,
+) -> List[Tuple[int, int, int]]:
+    """Pick up to 2 non-colliding (start_ms, end_ms, an_align) windows for the site promo tag."""
+    bottom_styles = ("Main", "Main (Blue)", "Narrator")
+    top_styles = ("Top", "Narrator - Top", "OP-Ara", "OP-Rom")
+
+    bottom_busy: List[Tuple[int, int]] = []
+    top_busy: List[Tuple[int, int]] = [(avoid_start_ms, avoid_end_ms)]
+    max_end_ms = avoid_end_ms
+
+    for ev in (entries or []):
+        st = int(getattr(ev, "start_ms", 0) or 0)
+        en = int(getattr(ev, "end_ms", 0) or 0)
+        max_end_ms = max(max_end_ms, en)
+        style = str(getattr(ev, "target_style", "") or "")
+        if style in bottom_styles:
+            bottom_busy.append((st, en))
+        elif style in top_styles:
+            top_busy.append((st, en))
+        elif style == "Signs":
+            yp = _extract_sign_y_pct(ev)
+            if yp is not None and yp >= 60.0:
+                bottom_busy.append((st, en))
+            else:
+                top_busy.append((st, en))
+
+    windows: List[Tuple[int, int, int]] = []
+
+    # Window 1: Early/opening region right after disclaimer, avoiding bottom subtitles first
+    early_lo = max(1500, avoid_end_ms + 1200)
+    early_hi = min(210000, max(early_lo + duration_ms, max_end_ms))
+    found_early = False
+    for t in range(early_lo, max(early_lo + 1, early_hi - duration_ms + 1), 1000):
+        if _interval_overlaps(t, t + duration_ms, [(avoid_start_ms, avoid_end_ms)]):
+            continue
+        if not _interval_overlaps(t, t + duration_ms, bottom_busy):
+            windows.append((t, t + duration_ms, 2))
+            found_early = True
+            break
+    if not found_early:
+        for t in range(early_lo, max(early_lo + 1, early_hi - duration_ms + 1), 1000):
+            if not _interval_overlaps(t, t + duration_ms, top_busy):
+                windows.append((t, t + duration_ms, 8))
+                found_early = True
+                break
+    if not found_early:
+        t0 = max(1500, avoid_end_ms + 1200)
+        windows.append((t0, t0 + duration_ms, 8))
+
+    # Window 2: Late/outro region for normal-length episodes (> 4 min)
+    if max_end_ms >= 240000:
+        late_lo = max(early_hi + 30000, max_end_ms - 110000)
+        late_hi = max_end_ms + 1000
+        for t in range(late_lo, max(late_lo + 1, late_hi - duration_ms + 1), 1000):
+            if not _interval_overlaps(t, t + duration_ms, bottom_busy):
+                windows.append((t, t + duration_ms, 2))
+                break
+
+    return windows
+
+
+def _compute_disclaimer_window_ms(entries: List[SubEntry], duration_ms: int = 6500) -> Tuple[int, int]:
+    """Start at 0:00:00 when episode starts immediately; wait until after OP/intro if episode opens with one."""
+    dlg_styles = ("Main", "Main (Blue)", "Top", "Narrator", "Narrator - Top")
+    op_styles = ("OP-Ara", "OP-Rom")
+
+    first_dlg_ms: Optional[int] = None
+    early_ops: List[SubEntry] = []
+    for ev in (entries or []):
+        st = int(getattr(ev, "start_ms", 0) or 0)
+        style = str(getattr(ev, "target_style", "") or "")
+        if style in dlg_styles and first_dlg_ms is None:
+            first_dlg_ms = st
+        if style in op_styles and st <= 45000:
+            early_ops.append(ev)
+
+    # Case 1: Tagged OP/Opening at the very beginning before any main dialogue
+    if early_ops:
+        first_op_ms = min(int(e.start_ms) for e in early_ops)
+        if first_dlg_ms is None or first_op_ms <= first_dlg_ms + 3000:
+            op_block_end = max(int(e.end_ms) for e in early_ops)
+            # Extend across contiguous OP lines within the opening 3 minutes
+            for ev in (entries or []):
+                if str(getattr(ev, "target_style", "")) in op_styles and int(ev.start_ms) <= 185000 and int(ev.start_ms) <= op_block_end + 15000:
+                    op_block_end = max(op_block_end, int(ev.end_ms))
+            post_dlg = next(
+                (int(ev.start_ms) for ev in (entries or []) if str(getattr(ev, "target_style", "")) in dlg_styles and int(ev.start_ms) >= op_block_end - 1000),
+                None,
+            )
+            start_ms = post_dlg if (post_dlg is not None and post_dlg <= op_block_end + 15000) else (op_block_end + 500)
+            return start_ms, start_ms + duration_ms
+
+    # Case 2: Un-tagged silent OP (typical ~65s-150s intro with zero dialogue before first speech)
+    if first_dlg_ms is not None and 65000 <= first_dlg_ms <= 150000:
+        return first_dlg_ms, first_dlg_ms + duration_ms
+
+    # Case 3: Episode starts right away (cold open or immediate dialogue) -> second 0
+    return 0, duration_ms
+
+
 def _ms_to_ass_time(ms: int) -> str:
     ms = max(0, int(ms))
     return f"{ms // 3600000}:{(ms // 60000) % 60:02d}:{(ms // 1000) % 60:02d}.{(ms // 10) % 100:02d}"
@@ -1742,6 +1893,8 @@ def write_responsive_ass(
     soften_exclaim: bool = True,
     preserve_wording: bool = False,
     source_ref_path: Optional[str] = None,
+    include_disclaimer: bool = True,
+    include_site_tag: bool = True,
 ) -> str:
     prof = ensure_style_profile()
     geom = prof["responsive_geometry"]
@@ -1888,6 +2041,41 @@ def write_responsive_ass(
                     f"\\pos({px},{py})}}{val}{{\\fnHayah\\fs{fs_ar}\\b0}} :{ar_label}"
                 )
                 lines.append(f"Dialogue: 3,{st},{en},Rights,,0,0,0,,{txt}")
+
+    disc_start_ms, disc_end_ms = (0, 0)
+    if include_disclaimer:
+        disc_start_ms, disc_end_ms = _compute_disclaimer_window_ms(entries, duration_ms=6500)
+        fs_disc = round(target_h * (34.0 / 1080.0), 1)
+        bord_disc = round(max(1.5, target_h * (2.6 / 1080.0)), 2)
+        px_disc = round(target_w / 2.0, 1)
+        py_disc = round(target_h * 0.042, 1)
+        disc_font = _safe_font("Bahij Nassim")
+        disc_txt = (
+            f"{{\\an8\\pos({px_disc},{py_disc})\\fad(300,350)\\fn{disc_font}\\fs{fs_disc}\\b1"
+            f"\\c&H00FFFFFF&\\3c&H18000000&\\4c&H60000000&\\bord{bord_disc}\\shad1\\be{be_val}}}"
+            f"{DISCLAIMER_BANNER_AR}"
+        )
+        lines.append(f"Dialogue: 4,{_ms_to_ass_time(disc_start_ms)},{_ms_to_ass_time(disc_end_ms)},Rights,,0,0,0,,{disc_txt}")
+
+    if include_site_tag:
+        domain_lbl, ar_brand = _resolve_site_brand()
+        tag_windows = _compute_site_tag_windows_ms(entries, disc_start_ms, disc_end_ms, duration_ms=7000)
+        fs_tag_l1 = round(target_h * (54.0 / 1080.0), 1)
+        fs_tag_l2 = round(target_h * (58.0 / 1080.0), 1)
+        bord_tag = round(max(2.2, target_h * (3.8 / 1080.0)), 2)
+        tag_font = _safe_font("Bahij Nassim")
+        px_tag = round(target_w / 2.0, 1)
+        line1 = "# لمُشاهدة المزيد من الأنمي المترجم .. يرجى زيارتنا على موقعنا #"
+        line2 = f"\u200f| {domain_lbl} - {ar_brand} |"
+        for t_st, t_en, t_an in tag_windows:
+            py_tag = round(target_h * (0.048 if t_an == 8 else 0.945), 1)
+            tag_txt = (
+                f"{{\\an{t_an}\\pos({px_tag},{py_tag})\\fad(300,350)\\fn{tag_font}\\fs{fs_tag_l1}\\b1"
+                f"\\c&H00FF962E&\\3c&H00000000&\\4c&H90000000&\\bord{bord_tag}\\shad1.5\\be{be_val}}}"
+                f"{line1}\\N"
+                f"{{\\fs{fs_tag_l2}\\c&H00FFFFFF&}}{line2}"
+            )
+            lines.append(f"Dialogue: 4,{_ms_to_ass_time(t_st)},{_ms_to_ass_time(t_en)},Rights,,0,0,0,,{tag_txt}")
 
     os.makedirs(os.path.dirname(os.path.abspath(out_ass_path)), exist_ok=True)
     with open(out_ass_path, "w", encoding="utf-8-sig") as f:

@@ -141,6 +141,8 @@ def check_wp_status(
     season_number: int = 1,
     episode_number: str = "",
     anilist_id: str = "",
+    anime_id: int = 0,
+    season_id: int = 0,
 ) -> Dict[str, Any]:
     """Query `/wp-json/animerza/v1/ingest-status` to inspect existing published episodes."""
     base = site_url.strip().rstrip("/")
@@ -148,6 +150,10 @@ def check_wp_status(
         return {"ok": False, "found_anime": False, "published_episodes": [], "episode_exists": False}
 
     params: Dict[str, str] = {"season": str(max(1, int(season_number or 1)))}
+    if int(anime_id or 0) > 0:
+        params["anime_id"] = str(int(anime_id))
+    if int(season_id or 0) > 0:
+        params["season_id"] = str(int(season_id))
     if anime_title.strip():
         params["anime"] = anime_title.strip()
     if anilist_id.strip():
@@ -177,14 +183,20 @@ def report_auto_plan(
     spent_delta_usd: float = 0.0,
     old_queue_updates: Optional[List[Dict[str, Any]]] = None,
     event_log: str = "",
+    movie_queue_updates: Optional[List[Dict[str, Any]]] = None,
+    movies_done_delta: int = 0,
 ) -> Dict[str, Any]:
-    """Report spend delta, completed old-season job states, and activity log back to WordPress."""
+    """Report spend delta, completed old-season/movie job states, and activity log back to WordPress."""
     base, key = resolve_wp_credentials(site_url, ingest_key)
     if not base or not key:
         return {}
     payload: Dict[str, Any] = {"spent_delta_usd": round(max(0.0, float(spent_delta_usd)), 4)}
     if old_queue_updates:
         payload["old_queue_updates"] = old_queue_updates
+    if movie_queue_updates:
+        payload["movie_queue_updates"] = movie_queue_updates
+    if int(movies_done_delta or 0) > 0:
+        payload["movies_done_delta"] = int(movies_done_delta)
     if event_log.strip():
         payload["event_log"] = event_log.strip()
     url = f"{base}/wp-json/animerza/v1/auto-plan/report"
@@ -234,6 +246,8 @@ def publish_bulk_to_wp(
         if not ep_data["servers"] and not ep_data["downloads"]:
             continue
         payload: Dict[str, Any] = {
+            "anime_id": int(anime_meta.get("anime_id") or 0),
+            "season_id": int(anime_meta.get("season_id") or 0),
             "anime_title": anime_title,
             "anime_subtitle": str(anime_meta.get("anime_subtitle") or ""),
             "aliases": anime_meta.get("aliases") or [],
@@ -266,3 +280,56 @@ def publish_bulk_to_wp(
                 log_cb(f"❌ فشل النشر التلقائي للحلقة {ep_n} على ووردبريس: {exc}")
             results.append({"ok": False, "episode_number": ep_n, "error": str(exc)})
     return results
+
+
+def publish_movie_to_wp(
+    site_url: str,
+    ingest_key: str,
+    movie_meta: Dict[str, Any],
+    bulk_text: str,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Publish a single anime movie directly to WordPress via `/wp-json/animerza/v1/ingest-movie`."""
+    base, key = resolve_wp_credentials(site_url, ingest_key)
+    if not base or not key:
+        if log_cb:
+            log_cb("ℹ️ النشر المباشر للفيلم متخطي (WP_SITE_URL أو WP_INGEST_KEY غير مضبوط).")
+        return {"ok": False}
+
+    parsed = parse_bulk_links(bulk_text)
+    servers: List[Dict[str, str]] = []
+    downloads: List[Dict[str, str]] = []
+    for key_n in sorted(parsed):
+        servers.extend(parsed[key_n].get("servers") or [])
+        downloads.extend(parsed[key_n].get("downloads") or [])
+    if not servers and not downloads:
+        if log_cb:
+            log_cb("⚠️ لا توجد روابط صالحة لنشر الفيلم على ووردبريس.")
+        return {"ok": False}
+
+    movie_title = str(movie_meta.get("movie_title") or movie_meta.get("title") or movie_meta.get("anime_title") or "").strip()
+    payload: Dict[str, Any] = {
+        "movie_id": int(movie_meta.get("movie_id") or 0),
+        "movie_title": movie_title,
+        "aliases": movie_meta.get("aliases") or [],
+        "anilist_id": str(movie_meta.get("anilist_id") or ""),
+        "poster_url": str(movie_meta.get("poster_url") or ""),
+        "backdrop_url": str(movie_meta.get("backdrop_url") or ""),
+        "rating": str(movie_meta.get("rating") or ""),
+        "genres": movie_meta.get("genres") or [],
+        "release_year": str(movie_meta.get("release_year") or ""),
+        "duration": str(movie_meta.get("duration") or ""),
+        "quality": str(movie_meta.get("quality") or "1080p"),
+        "servers": servers,
+        "downloads": downloads,
+        "merge_links": True,
+        "trigger_telegram": True,
+    }
+    url = f"{base}/wp-json/animerza/v1/ingest-movie"
+    res = _wp_request(url, key, method="POST", payload=payload, timeout=45.0)
+    if log_cb:
+        log_cb(
+            f"🎬✅ نُشر فيلم {movie_title} مباشرة على ووردبريس "
+            f"(سيرفرات: {res.get('servers_count', 0)}, تحميل: {res.get('downloads_count', 0)}) {res.get('movie_url', '')}"
+        )
+    return res

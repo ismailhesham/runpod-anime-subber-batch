@@ -206,6 +206,7 @@ def check_pending_work(log_cb: Optional[Callable[[str], None]] = None, mode: str
     plan = auto_queue.load_live_plan(log_cb=log_cb)
     watchlist = list(plan.get("watchlist") or [])
     old_queue = list(plan.get("old_queue") or [])
+    movie_queue = list(plan.get("movie_queue") or [])
     site_url, ingest_key = wp_publisher.resolve_wp_credentials()
 
     single_on = bool(plan.get("single_enabled", True)) and eff_mode in ("single", "both")
@@ -217,14 +218,26 @@ def check_pending_work(log_cb: Optional[Callable[[str], None]] = None, mode: str
         if batch_on
         else []
     )
+    can_mv, rem_mv = auto_queue._is_movie_week_headroom(plan)
+    movie_pending = (
+        [
+            m for m in movie_queue
+            if str(m.get("state") or "pending") in ("pending", "in_progress")
+            and str(m.get("source_link") or "").strip()
+        ][:rem_mv]
+        if (batch_on and can_mv)
+        else []
+    )
     return {
         "plan": plan,
         "mode": eff_mode,
         "ongoing_count": len(ongoing),
         "old_count": len(old_pending),
-        "total_pending": len(ongoing) + len(old_pending),
+        "movie_count": len(movie_pending),
+        "total_pending": len(ongoing) + len(old_pending) + len(movie_pending),
         "ongoing": ongoing,
         "old_pending": old_pending,
+        "movie_pending": movie_pending,
     }
 
 

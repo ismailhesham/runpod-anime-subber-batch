@@ -91,7 +91,7 @@ def load_queues() -> Dict[str, List[Dict[str, Any]]]:
 
 
 def load_live_plan(log_cb: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
-    """Fetch complete Monthly Plan (budget, limits, watchlist, old_queue) from WordPress or local fallback."""
+    """Fetch complete Monthly Plan (budget, limits, watchlist, old_queue, movie_queue) from WordPress or local fallback."""
     site_url, ingest_key = wp_publisher.resolve_wp_credentials()
     if site_url and ingest_key:
         try:
@@ -111,8 +111,12 @@ def load_live_plan(log_cb: Optional[Callable[[str], None]] = None) -> Dict[str, 
         "max_vast_dph": 0.25,
         "max_episodes_per_run": 12,
         "extra_qualities": [720, 480],
+        "movies_per_week": 2,
+        "movies_week_start": _today_str(),
+        "movies_done_this_week": 0,
         "watchlist": q["watchlist"],
         "old_queue": q["old_queue"],
+        "movie_queue": [],
     }
 
 
@@ -393,6 +397,8 @@ def find_pending_ongoing_releases(
             continue
 
         published_set = set()
+        entry_anime_id = int(entry.get("anime_id") or 0)
+        entry_season_id = int(entry.get("season_id") or 0)
         if site_url and ingest_key:
             try:
                 st = wp_publisher.check_wp_status(
@@ -400,6 +406,8 @@ def find_pending_ongoing_releases(
                     anime_title=anime_title,
                     season_number=season_num,
                     anilist_id=str(entry.get("anilist_id") or ""),
+                    anime_id=entry_anime_id,
+                    season_id=entry_season_id,
                 )
                 for p_ep in st.get("published_episodes") or []:
                     try:
@@ -418,6 +426,10 @@ def find_pending_ongoing_releases(
             pending.append({
                 "kind": "ongoing",
                 "watchlist_entry": entry,
+                "anime_id": entry_anime_id,
+                "season_id": entry_season_id,
+                "season_title": str(entry.get("season_title") or ""),
+                "mirai_slug": str(entry.get("mirai_slug") or ""),
                 "anime_title": anime_title,
                 "season_number": season_num,
                 "episode_number": ep,
@@ -444,6 +456,30 @@ def _pick_translation_config(secrets: Dict[str, Any]) -> Tuple[str, str, str, st
     return "DeepSeek (الأسرع + أرخص)", deepseek_key, "deepseek-chat", "https://api.deepseek.com"
 
 
+def _detect_torrent_file_season(rel_path: str, default_season: int = 1) -> int:
+    """Detect the season number from a file's relative folder path/name inside a multi-season torrent."""
+    parts = [p for p in Path(str(rel_path or "")).parts if p]
+    # Check folders from innermost parent up to root, then filename, so 'Anime/Season 3/01.mkv' -> 3
+    for seg in reversed(parts):
+        found = _extract_explicit_season(seg)
+        if found is not None:
+            return found
+    return max(1, int(default_season or 1))
+
+
+def _resolve_mirai_aliases(anime_title: str, season_number: int) -> Tuple[List[str], List[str]]:
+    """Fetch AniList Romaji/English/Synonym aliases so MiraiAnime matches across title variants."""
+    try:
+        meta = media_ops.split_anime_season_meta([anime_title], use_anilist=True)
+        base_al = list(meta.get("base_aliases") or [])
+        seas_al = list(meta.get("season_aliases") or [])
+        if season_number > 1:
+            seas_al.append(f"Season {season_number}")
+        return list(dict.fromkeys(base_al)), list(dict.fromkeys(seas_al))
+    except Exception:
+        return [], ([f"Season {season_number}"] if season_number > 1 else [])
+
+
 def _process_video_files(
     vids: List[Path],
     anime_title: str,
@@ -460,8 +496,14 @@ def _process_video_files(
     preset: str = "p6",
     provider_override: str = "",
     api_key_override: str = "",
+    mirai_slug: str = "",
+    anime_id: int = 0,
+    season_id: int = 0,
+    season_title: str = "",
+    post_type: str = "episode",
+    movie_id: int = 0,
 ) -> Dict[str, Any]:
-    """Run Mirai (-> Gemini/DeepSeek unless mirai_only) -> NVENC burn -> Upload hosts -> Publish WP -> Cleanup."""
+    """Run Mirai (-> DeepSeek unless mirai_only) -> NVENC burn -> Upload hosts -> Publish WP -> Cleanup."""
     import app as subber_app
 
     secrets, cfg = _resolve_runtime_secrets_and_settings()
@@ -483,23 +525,27 @@ def _process_video_files(
     else:
         provider_label, api_key, llm_model, base_url = _pick_translation_config(secrets)
 
+    base_aliases, season_aliases = _resolve_mirai_aliases(anime_title, season_number)
     season_label = f"Season {season_number}" if season_number > 1 else ""
     manifest: List[Dict[str, Any]] = []
     for vp in sorted(vids, key=media_ops.episode_sort_key):
         ep_n = media_ops.extract_episode_number(vp.name)
+        ep_lbl = "EP1" if post_type == "movie" else (f"EP{int(ep_n)}" if ep_n is not None else vp.stem)
         manifest.append({
             "flow": "batch",
             "path": str(vp.resolve()),
             "name": vp.name,
             "size": vp.stat().st_size,
             "series": anime_title,
-            "season_label": season_label,
-            "ep_label": f"EP{int(ep_n)}" if ep_n is not None else vp.stem,
+            "season_label": "" if post_type == "movie" else season_label,
+            "base_aliases": base_aliases,
+            "season_aliases": season_aliases,
+            "ep_label": ep_lbl,
         })
 
     # 1. Prefetch Mirai human Arabic subtitles first; require embedded English subs on any episode missing from Mirai (no RAW!)
     log_cb(f"🔎 [1/4] البحث عن ترجمة بشرية في ميراي لـ {anime_title} (S{season_number:02d})...")
-    choices, mirai_notes = subber_app._mirai_prefetch(manifest, {})
+    choices, mirai_notes = subber_app._mirai_prefetch(manifest, {}, forced_slug=(mirai_slug or "").strip())
     if mirai_notes:
         for note in mirai_notes[:8]:
             log_cb(f"   • {note}")
@@ -622,20 +668,39 @@ def _process_video_files(
                 bulk_text = last_b
 
     # 3. Direct WordPress publish (triggers Telegram channel autopost & mobile app notification)
-    log_cb(f"🌐 [4/4] النشر المباشر على WordPress لـ {anime_title}...")
-    wp_res = wp_publisher.publish_bulk_to_wp(
-        site_url=site_url,
-        ingest_key=ingest_key,
-        anime_meta={
-            "anime_title": anime_title,
-            "season_number": season_number,
-            "anilist_id": anilist_id,
-            "poster_url": poster_url,
-        },
-        bulk_text=bulk_text,
-        status=status_slug,
-        log_cb=log_cb,
-    )
+    if post_type == "movie":
+        log_cb(f"🎬 [4/4] النشر المباشر للفيلم على WordPress: {anime_title}...")
+        wp_one = wp_publisher.publish_movie_to_wp(
+            site_url=site_url,
+            ingest_key=ingest_key,
+            movie_meta={
+                "movie_id": int(movie_id or 0),
+                "movie_title": anime_title,
+                "anilist_id": anilist_id,
+                "poster_url": poster_url,
+            },
+            bulk_text=bulk_text,
+            log_cb=log_cb,
+        )
+        wp_res = [wp_one] if wp_one else []
+    else:
+        log_cb(f"🌐 [4/4] النشر المباشر على WordPress لـ {anime_title}...")
+        wp_res = wp_publisher.publish_bulk_to_wp(
+            site_url=site_url,
+            ingest_key=ingest_key,
+            anime_meta={
+                "anime_id": int(anime_id or 0),
+                "season_id": int(season_id or 0),
+                "season_title": season_title,
+                "anime_title": anime_title,
+                "season_number": season_number,
+                "anilist_id": anilist_id,
+                "poster_url": poster_url,
+            },
+            bulk_text=bulk_text,
+            status=status_slug,
+            log_cb=log_cb,
+        )
 
     if cleanup_after and final_state.get("folder"):
         try:
@@ -679,6 +744,284 @@ def _budget_has_headroom(plan: Dict[str, Any], spent_now: float) -> bool:
 def _today_str() -> str:
     import time as _t
     return _t.strftime("%Y-%m-%d")
+
+
+def _filter_torrent_videos_by_folder(
+    raw_files: List[Tuple[int, str, int]],
+    folder_filter: str = "",
+) -> List[Tuple[int, str, int]]:
+    """Filter torrent file entries to video files, optionally locked strictly to one folder."""
+    vid_entries = [
+        (int(idx), str(rel), int(sz))
+        for idx, rel, sz in (raw_files or [])
+        if Path(str(rel)).suffix.lower() in media_ops.VIDEO_EXTENSIONS
+    ]
+    f_norm = str(folder_filter or "").replace("\\", "/").strip("/")
+    if not f_norm:
+        return vid_entries
+    if f_norm == ".":
+        root_only = [t for t in vid_entries if "/" not in t[1].replace("\\", "/").strip("/")]
+        return root_only or vid_entries
+
+    def _match_with_prefix(prefix: str) -> List[Tuple[int, str, int]]:
+        p_low = prefix.casefold()
+        hits: List[Tuple[int, str, int]] = []
+        for idx, rel, sz in vid_entries:
+            rel_norm = rel.replace("\\", "/").strip("/")
+            rel_dir = rel_norm.rsplit("/", 1)[0].casefold() if "/" in rel_norm else ""
+            if rel_dir == p_low or rel_dir.startswith(p_low + "/"):
+                hits.append((idx, rel, sz))
+        return hits
+
+    matched = _match_with_prefix(f_norm)
+    if not matched and "/" in f_norm:
+        matched = _match_with_prefix(f_norm.split("/", 1)[1])
+    return matched
+
+
+def _is_movie_week_headroom(plan: Dict[str, Any], today: Optional[str] = None) -> Tuple[bool, int]:
+    """Return (can_run_more_movies, remaining_this_week) inside the rolling 7-day movie quota."""
+    import datetime as _dt
+
+    cap = max(0, int(plan.get("movies_per_week") or 0))
+    if cap <= 0:
+        return False, 0
+    done = max(0, int(plan.get("movies_done_this_week") or 0))
+    start_s = str(plan.get("movies_week_start") or "").strip()
+    cur_s = today or _today_str()
+    if start_s:
+        try:
+            d0 = _dt.date.fromisoformat(start_s)
+            d1 = _dt.date.fromisoformat(cur_s)
+            if (d1 - d0).days >= 7:
+                done = 0
+        except Exception:
+            pass
+    rem = max(0, cap - done)
+    return rem > 0, rem
+
+
+def _execute_old_queue_job(
+    job: Dict[str, Any],
+    *,
+    plan_quals: Tuple[int, ...],
+    eff_max_eps: int,
+    processed_total: int,
+    session_spent: float,
+    hourly_rate: float,
+    allow_r2_plan: bool,
+    batch_mirai_only: bool,
+    site_url: str,
+    ingest_key: str,
+    today_s: str,
+    watchlist: List[Dict[str, Any]],
+    old_queue: List[Dict[str, Any]],
+    log: Callable[[str], None],
+    ignore_daily_cap: bool = False,
+) -> Tuple[int, float, int]:
+    """Run one old-season / folder job up to its share (or remaining daily pool in Pass 2)."""
+    import time as _time_mod
+
+    anime_title = str(job.get("title") or "").strip()
+    anime_id_job = int(job.get("anime_id") or 0)
+    season_id_job = int(job.get("season_id") or 0)
+    season_title_job = str(job.get("season_title") or "").strip()
+    folder_filter = str(job.get("folder_filter") or "").strip()
+    season_num = max(1, int(job.get("season") or 1))
+    src = str(job.get("source_link") or "").strip()
+    mirai_slug_job = str(job.get("mirai_slug") or "").strip()
+    if not anime_title or not src:
+        job["state"] = "failed"
+        save_queues(watchlist, old_queue, push_vault=True)
+        return 0, 0.0, 0
+
+    if not ignore_daily_cap and not _is_old_job_due_today(job, today=today_s):
+        log(f"⏭️ {anime_title} (S{season_num:02d}) استوفى حصته اليومية بالفعل ({today_s}) — يكمل غداً من نفس رابط التورنت.")
+        return 0, 0.0, 0
+
+    job["state"] = "in_progress"
+    save_queues(watchlist, old_queue, push_vault=True)
+
+    skipped_pairs: set = set()
+    for sk_tok in (job.get("skipped_episodes") or []):
+        s_tok = str(sk_tok).strip()
+        if ":" in s_tok:
+            sa, sb = s_tok.split(":", 1)
+            if sa.isdigit() and sb.isdigit():
+                skipped_pairs.add((int(sa), int(sb)))
+        elif s_tok.isdigit():
+            skipped_pairs.add((season_num, int(s_tok)))
+
+    done_files_set: set = {str(df).replace("\\", "/").strip() for df in (job.get("done_files") or []) if str(df).strip()}
+
+    try:
+        t0_job = _time_mod.monotonic()
+        raw_files = media_ops.list_torrent_files(src)
+        vid_files = _filter_torrent_videos_by_folder(raw_files, folder_filter)
+        parsed_files = []
+        for idx, rel, sz in vid_files:
+            # When locked to a user-chosen folder or WP season_id, never misguess season from filename text!
+            f_seas = season_num if (folder_filter or season_id_job > 0) else _detect_torrent_file_season(str(rel), default_season=season_num)
+            f_ep = media_ops.extract_episode_number(Path(str(rel)).name)
+            parsed_files.append((int(idx), f_seas, f_ep, str(rel), int(sz)))
+        parsed_files.sort(key=lambda t: (t[1], t[2] if t[2] is not None else 99999, t[3].lower()))
+
+        seasons_in_torrent = sorted({t[1] for t in parsed_files}) or [season_num]
+        published_by_season: Dict[int, set] = {s_i: set() for s_i in seasons_in_torrent}
+        for s_k, ep_k in skipped_pairs:
+            published_by_season.setdefault(s_k, set()).add(ep_k)
+
+        if site_url and ingest_key:
+            for s_i in seasons_in_torrent:
+                try:
+                    st = wp_publisher.check_wp_status(
+                        site_url, ingest_key,
+                        anime_title=anime_title,
+                        season_number=s_i,
+                        anilist_id=str(job.get("anilist_id") or ""),
+                        anime_id=anime_id_job,
+                        season_id=season_id_job if (len(seasons_in_torrent) == 1 and season_id_job > 0) else 0,
+                    )
+                    for p_ep in st.get("published_episodes") or []:
+                        try:
+                            published_by_season[s_i].add(int(p_ep))
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+        sel_indices: List[int] = []
+        sel_meta_by_name: Dict[str, Tuple[int, str, Optional[int]]] = {}
+        remaining_day_budget = max(1, eff_max_eps - processed_total)
+        batch_limit = remaining_day_budget if ignore_daily_cap else min(int(job.get("batch_size") or 12), remaining_day_budget)
+        for idx_t, f_seas, ep_n, rel_t, _sz_t in parsed_files:
+            norm_rel = rel_t.replace("\\", "/").strip()
+            if norm_rel in done_files_set:
+                continue
+            if ep_n is not None and int(ep_n) in published_by_season.get(f_seas, set()):
+                continue
+            sel_indices.append(idx_t)
+            sel_meta_by_name[Path(rel_t).name] = (f_seas, norm_rel, int(ep_n) if ep_n is not None else None)
+            if len(sel_indices) >= batch_limit:
+                break
+
+        if not sel_indices:
+            job["state"] = "done"
+            save_queues(watchlist, old_queue, push_vault=True)
+            try:
+                wp_publisher.report_auto_plan(
+                    site_url, ingest_key,
+                    old_queue_updates=[{"id": job.get("id"), "state": "done"}],
+                    event_log=f"اكتمل {anime_title} بالكامل ({folder_filter or f'{len(seasons_in_torrent)} موسم'})",
+                )
+            except Exception:
+                pass
+            log(f"✅ {anime_title} مكتمل بالكامل على ووردبريس!")
+            return 0, 0.0, 0
+
+        cdir = Path(os.environ.get("RUNPOD_RAW_ROOT", "/workspace/raw_cache")) / "_auto_old" / re.sub(r"[^A-Za-z0-9._-]+", "_", anime_title)
+        cdir.mkdir(parents=True, exist_ok=True)
+        vids = media_ops.download_season_batch(src, None, str(cdir), select_files=sel_indices or None, log_cb=log)
+
+        vids_by_season: Dict[int, List[Path]] = {}
+        for vp in vids:
+            if folder_filter or season_id_job > 0:
+                v_seas = season_num
+            else:
+                try:
+                    rel_vp = str(vp.relative_to(cdir))
+                except Exception:
+                    rel_vp = vp.name
+                v_seas = _detect_torrent_file_season(rel_vp, default_season=season_num)
+            vids_by_season.setdefault(v_seas, []).append(vp)
+
+        ep_done_job = 0
+        newly_skipped_tokens: List[str] = []
+        newly_done_files: List[str] = []
+        for s_grp in sorted(vids_by_season):
+            is_single_target = (len(seasons_in_torrent) == 1) or bool(folder_filter) or (season_id_job > 0)
+            res = _process_video_files(
+                vids=vids_by_season[s_grp],
+                anime_title=anime_title,
+                season_number=s_grp,
+                status_slug=str(job.get("status") or "completed"),
+                extra_qualities=tuple(int(q) for q in (job.get("extra_qualities") or plan_quals) if int(q) in (720, 480)),
+                anilist_id=str(job.get("anilist_id") or ""),
+                poster_url=str(job.get("poster_url") or ""),
+                log_cb=log,
+                cleanup_after=True,
+                allow_r2=allow_r2_plan,
+                mirai_only=batch_mirai_only,
+                mirai_slug=mirai_slug_job if is_single_target else "",
+                anime_id=anime_id_job,
+                season_id=season_id_job if is_single_target else 0,
+                season_title=season_title_job if is_single_target else "",
+            )
+            ep_done_grp = int(res.get("episodes_done", 0))
+            ep_done_job += ep_done_grp
+            sk_grp_set = {int(x) for x in (res.get("skipped_episodes") or [])}
+            for sk_n in sorted(sk_grp_set):
+                tok = f"{s_grp}:{int(sk_n)}"
+                newly_skipped_tokens.append(tok)
+                published_by_season.setdefault(s_grp, set()).add(int(sk_n))
+            if ep_done_grp > 0:
+                for vp in vids_by_season[s_grp]:
+                    meta_f = sel_meta_by_name.get(vp.name)
+                    if meta_f:
+                        _fs, norm_rel, ep_m = meta_f
+                        if ep_m is None or ep_m not in sk_grp_set:
+                            newly_done_files.append(norm_rel)
+                            done_files_set.add(norm_rel)
+
+        if newly_skipped_tokens:
+            cur_sk = [str(x) for x in (job.get("skipped_episodes") or [])]
+            job["skipped_episodes"] = sorted(set(cur_sk) | set(newly_skipped_tokens))
+        if newly_done_files:
+            cur_df = [str(x) for x in (job.get("done_files") or [])]
+            job["done_files"] = sorted(set(cur_df) | set(newly_done_files))
+
+        shutil.rmtree(cdir, ignore_errors=True)
+
+        remaining_eps = 0
+        for idx_t, f_seas, ep_n, rel_t, _sz_t in parsed_files:
+            norm_rel = rel_t.replace("\\", "/").strip()
+            if idx_t not in sel_indices and norm_rel not in done_files_set and (ep_n is None or int(ep_n) not in published_by_season.get(f_seas, set())):
+                remaining_eps += 1
+        job["state"] = "pending" if remaining_eps > 0 else "done"
+        job["last_run_date"] = today_s
+        save_queues(watchlist, old_queue, push_vault=True)
+
+        delta_usd = round(((_time_mod.monotonic() - t0_job) / 3600.0) * hourly_rate, 4)
+        try:
+            wp_publisher.report_auto_plan(
+                site_url, ingest_key,
+                spent_delta_usd=delta_usd,
+                old_queue_updates=[{
+                    "id": job.get("id"),
+                    "state": job["state"],
+                    "last_run_date": today_s,
+                    "skipped_episodes": newly_skipped_tokens,
+                    "done_files": newly_done_files,
+                }],
+                event_log=f"{'تكميل ' if ignore_daily_cap else 'دفعة '}{anime_title}: نشر {ep_done_job} حلقة (متبقي ~{remaining_eps} · ${delta_usd:.3f})",
+            )
+        except Exception:
+            pass
+        return ep_done_job, delta_usd, remaining_eps
+    except Exception as exc:
+        job["state"] = "failed"
+        job["last_error"] = str(exc)
+        save_queues(watchlist, old_queue, push_vault=True)
+        try:
+            wp_publisher.report_auto_plan(
+                site_url, ingest_key,
+                old_queue_updates=[{"id": job.get("id"), "state": "failed"}],
+                event_log=f"تعثر {anime_title}: {str(exc)[:100]}",
+            )
+        except Exception:
+            pass
+        log(f"❌ فشل معالجة موسم قديم ({anime_title}): {exc}")
+        return 0, 0.0, 0
 
 
 def _is_old_job_due_today(job: Dict[str, Any], today: Optional[str] = None) -> bool:
@@ -734,6 +1077,7 @@ def run_once(
 
     watchlist = list(plan.get("watchlist") or [])
     old_queue = list(plan.get("old_queue") or [])
+    movie_queue = list(plan.get("movie_queue") or [])
     plan_quals = tuple(int(q) for q in (plan.get("extra_qualities") or [720, 480]) if int(q) in (720, 480))
     eff_max_eps = min(int(max_episodes), max(1, int(plan.get("max_episodes_per_run") or max_episodes)))
     site_url, ingest_key = wp_publisher.resolve_wp_credentials()
@@ -773,6 +1117,10 @@ def run_once(
                     log_cb=log,
                     cleanup_after=True,
                     allow_r2=allow_r2_plan,
+                    mirai_slug=str(item.get("mirai_slug") or ""),
+                    anime_id=int(item.get("anime_id") or 0),
+                    season_id=int(item.get("season_id") or 0),
+                    season_title=str(item.get("season_title") or ""),
                 )
                 break
             except Exception as cand_exc:
@@ -800,145 +1148,149 @@ def run_once(
             pass
         shutil.rmtree(cdir, ignore_errors=True)
 
-    # B) Old Seasons queue (Batch Worker — Mirai-only by default, $0 API, daily per-job quota)
+    # B) Old Seasons / Torrent Folders queue — Pass 1 (fair per-job share) + Pass 2 (fill remaining daily quota)
     today_s = _today_str()
-    for job in (old_queue if batch_on else []):
-        if processed_total >= eff_max_eps or not _budget_has_headroom(plan, session_spent):
-            break
-        if str(job.get("state") or "pending") in ("done", "skipped"):
-            continue
-        anime_title = str(job.get("title") or "").strip()
-        season_num = max(1, int(job.get("season") or 1))
-        src = str(job.get("source_link") or "").strip()
-        if not anime_title or not src:
-            job["state"] = "failed"
-            save_queues(watchlist, old_queue, push_vault=True)
-            continue
-        if not _is_old_job_due_today(job, today=today_s):
-            log(f"⏭️ {anime_title} (S{season_num:02d}) استوفى حصته اليومية بالفعل ({today_s}) — يكمل غداً من نفس رابط التورنت.")
-            continue
+    auto_fill_quota = bool(plan.get("auto_fill_daily_quota", True))
+    if batch_on:
+        for job in old_queue:
+            if processed_total >= eff_max_eps or not _budget_has_headroom(plan, session_spent):
+                break
+            if str(job.get("state") or "pending") in ("done", "skipped"):
+                continue
+            ep_d, d_usd, _rem = _execute_old_queue_job(
+                job,
+                plan_quals=plan_quals,
+                eff_max_eps=eff_max_eps,
+                processed_total=processed_total,
+                session_spent=session_spent,
+                hourly_rate=hourly_rate,
+                allow_r2_plan=allow_r2_plan,
+                batch_mirai_only=batch_mirai_only,
+                site_url=site_url,
+                ingest_key=ingest_key,
+                today_s=today_s,
+                watchlist=watchlist,
+                old_queue=old_queue,
+                log=log,
+                ignore_daily_cap=False,
+            )
+            processed_total += ep_d
+            session_spent += d_usd
 
-        job["state"] = "in_progress"
-        save_queues(watchlist, old_queue, push_vault=True)
-
-        published_set = set()
-        for sk_ep in (job.get("skipped_episodes") or []):
-            try:
-                published_set.add(int(sk_ep))
-            except Exception:
-                pass
-        if site_url and ingest_key:
-            try:
-                st = wp_publisher.check_wp_status(
-                    site_url, ingest_key,
-                    anime_title=anime_title,
-                    season_number=season_num,
-                    anilist_id=str(job.get("anilist_id") or ""),
-                )
-                for p_ep in st.get("published_episodes") or []:
-                    try:
-                        published_set.add(int(p_ep))
-                    except Exception:
-                        pass
-            except Exception as exc:
-                pass
-
-        try:
-            t0_job = _time_mod.monotonic()
-            raw_files = media_ops.list_torrent_files(src)
-            t_files = [
-                (int(idx), str(rel), int(sz))
-                for idx, rel, sz in raw_files
-                if Path(str(rel)).suffix.lower() in media_ops.VIDEO_EXTENSIONS
-            ]
-            t_files.sort(key=lambda t: media_ops.episode_sort_key(Path(t[1])))
-            sel_indices: List[int] = []
-            batch_limit = min(int(job.get("batch_size") or 12), max(1, eff_max_eps - processed_total))
-            for idx_t, rel_t, _sz_t in t_files:
-                ep_n = media_ops.extract_episode_number(Path(rel_t).name)
-                if ep_n is not None and int(ep_n) in published_set:
-                    continue
-                sel_indices.append(idx_t)
-                if len(sel_indices) >= batch_limit:
+        # Pass 2: If daily cap still has headroom (e.g. Naruto finished early), spill over into remaining active folders/jobs
+        if auto_fill_quota and processed_total < eff_max_eps and _budget_has_headroom(plan, session_spent):
+            rem_pool = eff_max_eps - processed_total
+            pending_more = [j for j in old_queue if str(j.get("state") or "pending") in ("pending", "in_progress") and str(j.get("source_link") or "").strip()]
+            if pending_more:
+                log(f"🔄 بدء الدورة الثانية (تكميل باقي السقف اليومي): متبقي {rem_pool} حلقة متاحة لليوم...")
+            pass2_done_ids: set = set()
+            for job in old_queue:
+                if processed_total >= eff_max_eps or not _budget_has_headroom(plan, session_spent):
                     break
+                jid_p2 = str(job.get("id") or id(job))
+                if jid_p2 in pass2_done_ids:
+                    continue
+                if str(job.get("state") or "pending") not in ("pending", "in_progress"):
+                    continue
+                pass2_done_ids.add(jid_p2)
+                ep_d2, d_usd2, _rem2 = _execute_old_queue_job(
+                    job,
+                    plan_quals=plan_quals,
+                    eff_max_eps=eff_max_eps,
+                    processed_total=processed_total,
+                    session_spent=session_spent,
+                    hourly_rate=hourly_rate,
+                    allow_r2_plan=allow_r2_plan,
+                    batch_mirai_only=batch_mirai_only,
+                    site_url=site_url,
+                    ingest_key=ingest_key,
+                    today_s=today_s,
+                    watchlist=watchlist,
+                    old_queue=old_queue,
+                    log=log,
+                    ignore_daily_cap=True,
+                )
+                processed_total += ep_d2
+                session_spent += d_usd2
 
-            if not sel_indices and t_files:
-                job["state"] = "done"
-                save_queues(watchlist, old_queue, push_vault=True)
-                try:
+    # C) Weekly Anime Movies Queue (1-2 movies per week quota -> publishes directly to WP Movies CPT)
+    can_mv, rem_mv_quota = _is_movie_week_headroom(plan, today=today_s)
+    if batch_on and can_mv:
+        mv_done_now = 0
+        for mv in movie_queue:
+            if mv_done_now >= rem_mv_quota or processed_total >= eff_max_eps or not _budget_has_headroom(plan, session_spent):
+                break
+            if str(mv.get("state") or "pending") not in ("pending", "in_progress"):
+                continue
+            mv_title = str(mv.get("title") or "").strip()
+            mv_src = str(mv.get("source_link") or "").strip()
+            if not mv_title or not mv_src:
+                continue
+            mv_id_wp = int(mv.get("movie_id") or 0)
+            mv_mirai = str(mv.get("mirai_slug") or "").strip()
+            t0_mv = _time_mod.monotonic()
+            cdir_mv = Path(os.environ.get("RUNPOD_RAW_ROOT", "/workspace/raw_cache")) / "_auto_movies" / re.sub(r"[^A-Za-z0-9._-]+", "_", mv_title)
+            cdir_mv.mkdir(parents=True, exist_ok=True)
+            try:
+                raw_mv_files = media_ops.list_torrent_files(mv_src)
+                mv_folder = str(mv.get("folder_filter") or "").strip()
+                vid_entries = _filter_torrent_videos_by_folder(raw_mv_files, mv_folder)
+                sel_mv_idx = None
+                if vid_entries:
+                    main_vid = max(vid_entries, key=lambda t: t[2])
+                    sel_mv_idx = [main_vid[0]]
+                vids_mv = media_ops.download_season_batch(mv_src, None, str(cdir_mv), select_files=sel_mv_idx, log_cb=log)
+                if not vids_mv:
+                    raise RuntimeError("لم يتم العثور على ملف فيديو داخل تورنت الفيلم.")
+                main_v_file = max(vids_mv, key=lambda p: p.stat().st_size if p.exists() else 0)
+                res_mv = _process_video_files(
+                    vids=[main_v_file],
+                    anime_title=mv_title,
+                    season_number=1,
+                    status_slug="completed",
+                    extra_qualities=plan_quals,
+                    anilist_id=str(mv.get("anilist_id") or ""),
+                    poster_url=str(mv.get("poster_url") or ""),
+                    log_cb=log,
+                    cleanup_after=True,
+                    allow_r2=allow_r2_plan,
+                    mirai_only=batch_mirai_only,
+                    mirai_slug=mv_mirai,
+                    post_type="movie",
+                    movie_id=mv_id_wp,
+                )
+                delta_mv = round(((_time_mod.monotonic() - t0_mv) / 3600.0) * hourly_rate, 4)
+                session_spent += delta_mv
+                ep_mv_done = int(res_mv.get("episodes_done", 0))
+                if ep_mv_done > 0:
+                    mv["state"] = "done"
+                    mv["last_run_date"] = today_s
+                    mv_done_now += 1
+                    processed_total += 1
                     wp_publisher.report_auto_plan(
                         site_url, ingest_key,
-                        old_queue_updates=[{"id": job.get("id"), "state": "done"}],
-                        event_log=f"اكتمل الموسم القديم {anime_title} S{season_num:02d}",
+                        spent_delta_usd=delta_mv,
+                        movie_queue_updates=[{"id": mv.get("id"), "state": "done", "last_run_date": today_s}],
+                        movies_done_delta=1,
+                        event_log=f"فيلم أسبوعي: نشر {mv_title} (${delta_mv:.3f})",
                     )
-                except Exception:
-                    pass
-                log(f"✅ الموسم {anime_title} (S{season_num:02d}) مكتمل بالفعل على ووردبريس!")
-                continue
-
-            cdir = Path(os.environ.get("RUNPOD_RAW_ROOT", "/workspace/raw_cache")) / "_auto_old" / re.sub(r"[^A-Za-z0-9._-]+", "_", anime_title) / f"s{season_num}"
-            cdir.mkdir(parents=True, exist_ok=True)
-            vids = media_ops.download_season_batch(src, None, str(cdir), select_files=sel_indices or None, log_cb=log)
-            res = _process_video_files(
-                vids=vids,
-                anime_title=anime_title,
-                season_number=season_num,
-                status_slug=str(job.get("status") or "completed"),
-                extra_qualities=tuple(int(q) for q in (job.get("extra_qualities") or plan_quals) if int(q) in (720, 480)),
-                anilist_id=str(job.get("anilist_id") or ""),
-                poster_url=str(job.get("poster_url") or ""),
-                log_cb=log,
-                cleanup_after=True,
-                allow_r2=allow_r2_plan,
-                mirai_only=batch_mirai_only,
-            )
-            ep_done = int(res.get("episodes_done", len(vids)))
-            newly_skipped = [int(x) for x in (res.get("skipped_episodes") or [])]
-            if newly_skipped:
-                merged_sk = sorted(set(int(x) for x in (job.get("skipped_episodes") or [])) | set(newly_skipped))
-                job["skipped_episodes"] = merged_sk
-                published_set.update(newly_skipped)
-            processed_total += ep_done
-            shutil.rmtree(cdir, ignore_errors=True)
-
-            remaining_eps = 0
-            for idx_t, rel_t, _sz_t in t_files:
-                ep_n = media_ops.extract_episode_number(Path(rel_t).name)
-                if idx_t not in sel_indices and (ep_n is None or int(ep_n) not in published_set):
-                    remaining_eps += 1
-            job["state"] = "pending" if remaining_eps > 0 else "done"
-            job["last_run_date"] = today_s
-            save_queues(watchlist, old_queue, push_vault=True)
-
-            delta_usd = round(((_time_mod.monotonic() - t0_job) / 3600.0) * hourly_rate, 4)
-            session_spent += delta_usd
-            try:
+                else:
+                    mv["state"] = "skipped"
+                    wp_publisher.report_auto_plan(
+                        site_url, ingest_key,
+                        movie_queue_updates=[{"id": mv.get("id"), "state": "skipped"}],
+                        event_log=f"تخطي فيلم {mv_title} (لا توجد ترجمة متاحة على ميراي حالياً)",
+                    )
+            except Exception as exc:
+                mv["state"] = "failed"
                 wp_publisher.report_auto_plan(
                     site_url, ingest_key,
-                    spent_delta_usd=delta_usd,
-                    old_queue_updates=[{
-                        "id": job.get("id"),
-                        "state": job["state"],
-                        "last_run_date": today_s,
-                        "skipped_episodes": newly_skipped,
-                    }],
-                    event_log=f"دفعة {anime_title} S{season_num:02d}: نشر {ep_done} حلقة (متبقي ~{remaining_eps} · ${delta_usd:.3f})",
+                    movie_queue_updates=[{"id": mv.get("id"), "state": "failed"}],
+                    event_log=f"تعثر فيلم {mv_title}: {str(exc)[:100]}",
                 )
-            except Exception:
-                pass
-        except Exception as exc:
-            job["state"] = "failed"
-            job["last_error"] = str(exc)
-            save_queues(watchlist, old_queue, push_vault=True)
-            try:
-                wp_publisher.report_auto_plan(
-                    site_url, ingest_key,
-                    old_queue_updates=[{"id": job.get("id"), "state": "failed"}],
-                    event_log=f"تعثر {anime_title}: {str(exc)[:100]}",
-                )
-            except Exception:
-                pass
-            log(f"❌ فشل معالجة موسم قديم ({anime_title}): {exc}")
+                log(f"❌ فشل معالجة فيلم أسبوعي ({mv_title}): {exc}")
+            finally:
+                shutil.rmtree(cdir_mv, ignore_errors=True)
 
     if self_stop:
         _try_self_stop_vast(log)

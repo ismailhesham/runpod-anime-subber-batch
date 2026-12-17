@@ -24,6 +24,7 @@ def _run_batch_ui(
     anime_title: str,
     season_num: int,
     torrent_link: str,
+    mirai_slug: str,
     batch_limit: int,
     mirai_only: bool,
     cq_val: int,
@@ -71,54 +72,78 @@ def _run_batch_ui(
     yield "\n".join(logs), "", []
 
     try:
-        published_set = set()
-        if wp_url.strip() and wp_key.strip():
-            try:
-                st = wp_publisher.check_wp_status(wp_url.strip(), wp_key.strip(), anime_title=title_s, season_number=max(1, int(season_num)))
-                for p_ep in st.get("published_episodes") or []:
-                    published_set.add(int(p_ep))
-                if published_set:
-                    log(f"⏭️ تم رصد {len(published_set)} حلقة منشورة بالفعل على ووردبريس وسيتم تخطيها.")
-            except Exception:
-                pass
-
+        base_season = max(1, int(season_num))
         raw_files = media_ops.list_torrent_files(src)
-        t_files = [
-            (int(idx), str(rel), int(sz))
-            for idx, rel, sz in raw_files
-            if Path(str(rel)).suffix.lower() in media_ops.VIDEO_EXTENSIONS
-        ]
-        t_files.sort(key=lambda t: media_ops.episode_sort_key(Path(t[1])))
+        parsed_files = []
+        for idx, rel, sz in raw_files:
+            if Path(str(rel)).suffix.lower() not in media_ops.VIDEO_EXTENSIONS:
+                continue
+            f_seas = auto_queue._detect_torrent_file_season(str(rel), default_season=base_season)
+            f_ep = media_ops.extract_episode_number(Path(str(rel)).name)
+            parsed_files.append((int(idx), f_seas, f_ep, str(rel), int(sz)))
+        parsed_files.sort(key=lambda t: (t[1], t[2] if t[2] is not None else 99999, t[3].lower()))
+
+        seasons_found = sorted({t[1] for t in parsed_files}) or [base_season]
+        published_by_season = {s_i: set() for s_i in seasons_found}
+        if wp_url.strip() and wp_key.strip():
+            for s_i in seasons_found:
+                try:
+                    st = wp_publisher.check_wp_status(wp_url.strip(), wp_key.strip(), anime_title=title_s, season_number=s_i)
+                    for p_ep in st.get("published_episodes") or []:
+                        published_by_season[s_i].add(int(p_ep))
+                except Exception:
+                    pass
+            total_pub = sum(len(v) for v in published_by_season.values())
+            if total_pub:
+                log(f"⏭️ تم رصد {total_pub} حلقة منشورة بالفعل عبر {len(seasons_found)} موسم وسيتم تخطيها.")
+
         sel_indices: List[int] = []
-        for idx_t, rel_t, _sz in t_files:
-            ep_n = media_ops.extract_episode_number(Path(rel_t).name)
-            if ep_n is not None and int(ep_n) in published_set:
+        for idx_t, f_seas, ep_n, _rel_t, _sz in parsed_files:
+            if ep_n is not None and int(ep_n) in published_by_season.get(f_seas, set()):
                 continue
             sel_indices.append(idx_t)
             if len(sel_indices) >= max(1, int(batch_limit)):
                 break
 
-        log(f"⬇️ تحميل {len(sel_indices) or len(t_files)} حلقة غير منشورة من تورنت الموسم...")
+        log(f"⬇️ تحميل {len(sel_indices) or len(parsed_files)} حلقة غير منشورة ({len(seasons_found)} موسم مكتشف في التورنت)...")
         yield "\n".join(logs), "", []
 
         vids = media_ops.download_season_batch(src, None, str(cdir), select_files=sel_indices or None, log_cb=log)
-        res = auto_queue._process_video_files(
-            vids=vids,
-            anime_title=title_s,
-            season_number=max(1, int(season_num)),
-            status_slug="completed",
-            extra_qualities=tuple(quals),
-            anilist_id="",
-            poster_url="",
-            log_cb=log,
-            cleanup_after=bool(cleanup_after),
-            allow_r2=bool(enable_r2),
-            mirai_only=bool(mirai_only),
-            cq=int(cq_val or 18),
-            preset="p6",
-        )
-        log(f"✅ انتهت دفعة {title_s} بنجاح ({res.get('episodes_done', 0)} حلقة)!")
-        yield "\n".join(logs), str(res.get("bulk_text") or ""), list(res.get("files") or [])
+        vids_by_season = {}
+        for vp in vids:
+            try:
+                rel_vp = str(vp.relative_to(cdir))
+            except Exception:
+                rel_vp = vp.name
+            v_s = auto_queue._detect_torrent_file_season(rel_vp, default_season=base_season)
+            vids_by_season.setdefault(v_s, []).append(vp)
+
+        all_bulks: List[str] = []
+        all_files: List[str] = []
+        done_total = 0
+        for s_grp in sorted(vids_by_season):
+            res = auto_queue._process_video_files(
+                vids=vids_by_season[s_grp],
+                anime_title=title_s,
+                season_number=s_grp,
+                status_slug="completed",
+                extra_qualities=tuple(quals),
+                anilist_id="",
+                poster_url="",
+                log_cb=log,
+                cleanup_after=bool(cleanup_after),
+                allow_r2=bool(enable_r2),
+                mirai_only=bool(mirai_only),
+                cq=int(cq_val or 18),
+                preset="p6",
+                mirai_slug=(mirai_slug or "").strip() if len(seasons_found) == 1 else "",
+            )
+            done_total += int(res.get("episodes_done", 0))
+            if res.get("bulk_text"):
+                all_bulks.append(str(res["bulk_text"]))
+            all_files.extend(list(res.get("files") or []))
+        log(f"✅ انتهت دفعة {title_s} بنجاح ({done_total} حلقة منشورة عبر {len(vids_by_season)} موسم)!")
+        yield "\n".join(logs), "\n\n".join(all_bulks), all_files
     except Exception as exc:
         log(f"❌ تعذر إتمام الدفعة: {exc}")
         yield "\n".join(logs), "", []
@@ -134,7 +159,9 @@ def build_batch_ui() -> gr.Blocks:
             anime_title = gr.Textbox(label="📺 اسم الأنمي الرسمي", placeholder="Death Note", scale=3)
             season_num = gr.Number(value=1, precision=0, minimum=1, label="الموسم", scale=1)
             batch_limit = gr.Slider(1, 60, value=12, step=1, label="عدد الحلقات في الجلسة", scale=2)
-        torrent_link = gr.Textbox(label="🧲 رابط ماجنت / تورنت الموسم الكامل (لا يبحث في Nyaa)", placeholder="magnet:?xt=urn:btih:...")
+        with gr.Row():
+            torrent_link = gr.Textbox(label="🧲 رابط ماجنت / تورنت الموسم أو المواسم الكاملة (يقسم المواسم تلقائياً)", placeholder="magnet:?xt=urn:btih:... أو https://nyaa.si/download/....torrent", scale=3)
+            mirai_slug = gr.Textbox(label="🔗 اسم أو رابط ميراي (اختياري لو الاسم مختلف جداً)", placeholder="https://miraianime.net/subtitle/... أو slug", scale=2)
         with gr.Row():
             mirai_only = gr.Checkbox(value=True, label="🕊️ ميراي فقط ($0 API — يرفض أي حلقة غير متوفرة على ميراي)")
             cq_val = gr.Dropdown([("💎 فائقة حادة (CQ 18 - موصى به)", 18), ("🔥 قريبة من الخام (CQ 16)", 16), ("⚖️ متوازن (CQ 20)", 20)], value=18, label="🎯 جودة الفيديو (CQ)")
@@ -150,7 +177,7 @@ def build_batch_ui() -> gr.Blocks:
         run_btn.click(
             _run_batch_ui,
             inputs=[
-                anime_title, season_num, torrent_link, batch_limit, mirai_only,
+                anime_title, season_num, torrent_link, mirai_slug, batch_limit, mirai_only,
                 cq_val, extra_720, extra_480,
                 conn["wp_url"], conn["wp_key"], conn["mp4_key"], conn["sw_key"], conn["px_key"],
                 conn["enable_r2"], conn["cleanup"],
