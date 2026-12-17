@@ -79,23 +79,49 @@ REAL_FAMILY_ALIAS = {
     "FF Dusha": "FF Dusha Arabic",
 }
 
-STYLE_PROFILE_VERSION = 4
+STYLE_PROFILE_VERSION = 5
 
 DEFAULT_CELESTIAL_PROFILE = {
     "profile_version": STYLE_PROFILE_VERSION,
     "translator_profile": "celestial_dragons",
     "linguistic_rules": [
-        "فصحى أدبية مكثفة، جمل قصيرة (وسيط ~21 حرف، الحد الأقصى العملي 55 حرفاً بدون تكديس سطرين \\N)",
+        "فصحى أدبية مكثفة، جمل قصيرة رشيقة (وسيط ~21 حرف، الحد الأقصى العملي 55 حرفاً بدون تكديس سطرين \\N)",
         "! و ، و ... تُكتب في بداية النص المنطقي لملفات ASS بدون RLE؛ بينما ؟ تبقى في آخر السطر؛ والتعجب مع الاستفهام: !...؟",
-        "الجملة المقسومة على حدثين متتاليين: تنتهي الأولى أو تبدأ الثانية بـ ...",
+        "الجملة المقسومة على حدثين متتاليين (بالمقارنة مع context_before و context_after): اربط صياغتها نحوياً لتُقرأ بسلاسة عند التتابع، وتنتهي الأولى أو تبدأ الثانية بـ ...",
         "الكلام المقطوع فجأة: آخر حرف بالتطويل متبوعاً بـ ... في البداية مثل (...أنا لن أسـ)",
         "التلعثم: الحرف الأول + تطويل وشرطة + الكلمة كاملة مثل (مـ-مهلًا) أو (نحـ-نحتاج)",
         "الألقاب اليابانية تُحفظ بشرطة ملتصقة بالاسم: -سان، -ساما، -تشان، -كن، -دونو، -سينباي، -سينسي، والنداء بـ يا",
-        "التشكيل انتقائي وظيفي: تنوين النصب (حقًا، مهلًا، حتمًا) وتشكيل الضمائر للتفريق (أنتَ/أنتِ، لكَ/لكِ)",
-        "الشتائم المعتمدة بأسلوب المترجم: أيها الوغد، أيها الوضيع، أيها اللعين، أيها الأحمق، تبًا، سحقًا",
+        "الألقاب والكنى الساخرة والمركبة (Portmanteaus مثل Baka-Asta ← غبيستا): صُغْها بلفظ عربي مدموج خفيف الظل يحمل نفس الإيقاع لا بترجمة حرفية مفككة",
+        "التشكيل انتقائي وظيفي: تنوين النصب (حقًا، مهلًا، حتمًا) وتشكيل الضمائر للتفريق (أنتَ/أنتِ، لكَ/لكِ) وحافظ على تذكير وتأنيث المتكلم والمخاطب حسب السياق",
+        "الشتائم والتعبيرات الانفعالية بأسلوب المترجم: أيها الوغد، أيها الوضيع، أيها اللعين، أيها الأحمق، تبًا، سحقًا",
+        "تجنب الحشو المترجم حرفياً مثل (كما تعلم، في الواقع، يا إلهي، هل أنت جاد) واستبدله بتعبيرات أنمي فصيحة موجزة ومشحونة عاطفياً",
         "حرف چ لصوت j الياباني، وحرف ڤ لصوت v في الأسماء والمصطلحات",
         "مصطلحات العالم الخيالي الخاصة تُكتب بنطقها مع ال التعريف، والمفاهيم الوصفية ذات المعنى تُترجم فصيحاً",
     ],
+    "avoid_literal_idioms": {
+        "Leave it to me": "دع الأمر لي / اعتمد عليّ (لا: اتركه لي)",
+        "What's the big deal?": "ما الخطب في ذلك؟ / علامَ كل هذه الجلبة؟",
+        "Don't get the wrong idea": "لا تسئ الفهم / لا يذهب ظنك بعيدًا",
+        "You've got to be kidding me": "لا بد أنك تمزح / أمزاح هذا؟",
+        "I see": "هكذا إذن / فهمت (حسب الموقف، لا: أنا أرى)",
+        "Just in case": "تحسبًا لأي طارئ / من باب الاحتياط",
+        "Pull yourself together": "تمالك نفسك / استجمع رباطة جأشك",
+        "Make up your mind": "احسم أمرك / قرّر ما تريد",
+        "Hold on / Wait a sec": "مهلًا / تريّث لحظة",
+        "It can't be helped": "لا حيلة لنا / لا مفر من ذلك",
+        "Nothing I can do": "ليس بيدي حيلة",
+        "Long time no see": "طال غيابك / مضى زمن طويل",
+        "Knock it off / Cut it out": "كفى هراءً / أوقف هذا فورًا",
+        "No way!": "مستحيل! / لا يُعقل! (لا: لا طريق)",
+        "Piece of cake": "أمر هيّن / أسهل من شربة ماء",
+        "I'm counting on you": "أعوّل عليك / أملي معقود عليك",
+        "What on earth...?": "بحق الجحيم ما...؟ / ما الذي...؟",
+        "Take care of him/them": "تولَّ أمره / اقضِ عليه (في القتال) أو اعتنِ به (في السياق الهادئ)",
+        "That reminds me": "على ذكر هذا / بالمناسبة",
+        "Easier said than done": "القول أسهل من الفعل",
+        "Look who's talking": "انظر من يتكلم / رمتني بدائها",
+        "Give me a break": "أرحني من هذا الهراء / دعني وشأني",
+    },
     "never_copy_errors": {
         "لم يبقى": "لم يبقَ",
         "لا يبقى ": "لا يبقَ ",
@@ -251,14 +277,18 @@ def _safe_font(font_name: str) -> str:
     return FONT_FALLBACK_MAP.get(font_name, "Bahij Nassim")
 
 
-def _build_celestial_system_prompt(series_name: str = "", glossary: Optional[Dict] = None) -> str:
+def _build_celestial_system_prompt(
+    series_name: str = "",
+    glossary: Optional[Dict] = None,
+    episode_brief: Optional[Dict] = None,
+) -> str:
     prof = ensure_style_profile()
     rules_txt = "\n".join(f"- {r}" for r in prof.get("linguistic_rules", []))
     idioms = prof.get("avoid_literal_idioms") or {}
     idioms_txt = ""
     if isinstance(idioms, dict) and idioms:
         idioms_txt = "\n\n### تجنب الترجمة الحرفية لهذه التعبيرات الشائعة:\n" + "\n".join(
-            f"- {k} ← {v}" for k, v in list(idioms.items())[:15]
+            f"- {k} ← {v}" for k, v in list(idioms.items())[:24]
         )
     examples = prof.get("few_shot_examples", [])
     ex_lines = []
@@ -284,12 +314,20 @@ def _build_celestial_system_prompt(series_name: str = "", glossary: Optional[Dic
     elif series_name.strip():
         glossary_block = f"\n\n### سياق العمل: هذا الحوار من أنمي «{series_name.strip()}». وحّد كتابة أسماء الشخصيات والتقنيات بدقة."
 
+    brief_block = ""
+    if isinstance(episode_brief, dict) and any(episode_brief.get(k) for k in ("summary", "speakers", "nicknames_and_terms")):
+        brief_block = (
+            "\n\n### ملخص وسياق هذه الحلقة تحديداً (التزم بجنس الشخصيات ونبرة الحوار والألقاب المبتكرة):\n"
+            + json.dumps(episode_brief, ensure_ascii=False, indent=2)
+        )
+
     return f"""أنت مترجم أنمي عربي محترف تحاكي البصمة اللغوية والأسلوبية لفريق Celestial-Dragons بدقة 95%+.
-مهمتك ترجمة عناصر "items" في الحمولة المرسلة (من الإنجليزية أو اليابانية المفرّغة صوتياً) إلى العربية الفصحى الأدبية المكثفة.
+مهمتك ترجمة عناصر "items" في الحمولة المرسلة (من الإنجليزية أو اليابانية المفرّغة صوتياً) إلى العربية الفصحى الأدبية المكثفة الحية — ترجمة معنى ومشاعر ونبرة لا ترجمة حرفية جافة.
 
 ### القواعد الصارمة لأسلوب المترجم:
 {rules_txt}
-- إذا وُجد حقل "context_before" فهو لقراءة السياق وضبط التذكير والتأنيث فقط — لا تُعد ترجمته ولا تُدرج معرّفاته في الناتج.
+- إذا وُجد حقل "context_before" أو "context_after" فهما لقراءة السياق وضبط التذكير والتأنيث والربط النحوي للسطور المقسومة فقط — لا تُعد ترجمتهما ولا تُدرج معرّفاتهما في الناتج.
+- لوحّت الشخصية بلقب ساخر مدموج أو نكتة لفظية، انقل روح السخرية بدمج أو صياغة عربية طبيعية موجزة (مثل Baka-Asta ← غبيستا)، ووزّع نبرة الكلام حسب المتحدث (متغطرس/حماسي/ساخر/وقور).
 - ممنوع تماماً استخدام كسر السطر (\\N) داخل جمل الحوار العادي؛ اجعل الصياغة مكثفة ورشيقة في سطر واحد متماسك.
 - للستايل "Narrator" أو "Narrator - Top": استخدم سرداً أدبياً فخيماً.
 - للستايل "OP-Ara" أو "ED-Ara": استخدم صياغة شاعرية غنائية موزونة.
@@ -297,14 +335,15 @@ def _build_celestial_system_prompt(series_name: str = "", glossary: Optional[Dic
 - تجنب الأخطاء النحوية الشائعة (مثل: اكتب «لم يبقَ» وليس «لم يبقى»، «وحدكِ» وليس «وحدكي»).{idioms_txt}
 
 ### نماذج مرجعية حية من أسلوب المترجم في الصياغة وعلامات الترقيم:
-{examples_txt}{glossary_block}
+{examples_txt}{glossary_block}{brief_block}
 
 ### صيغة الإخراج الإلزامية:
 أرجع كائن JSON صالحاً فقط (بدون أي شرح أو علامات markdown) يحتوي على كل مفتاح "id" موجود في "items" وقيمته الترجمة العربية النهائية كاملة دون إسقاط أو دمج أي سطر."""
 
 
-def probe_embedded_subtitles(video_path: str) -> Optional[Tuple[int, str]]:
-    """Find the best embedded text subtitle stream in an MKV/MP4."""
+def probe_embedded_subtitles(video_path: str, english_required: bool = False) -> Optional[Tuple[int, str]]:
+    """Find the best embedded text dialogue subtitle stream in an MKV/MP4.
+    When `english_required=True`, rejects RAW / signs-only / non-English tracks."""
     cmd = [
         "ffprobe", "-v", "error",
         "-select_streams", "s",
@@ -325,8 +364,14 @@ def probe_embedded_subtitles(video_path: str) -> Optional[Tuple[int, str]]:
         tags = st.get("tags") or {}
         lang = (tags.get("language") or "").lower()
         title = (tags.get("title") or "").lower()
+        is_signs_only = ("sign" in title or "song" in title) and "full" not in title and "dialogue" not in title and "eng" not in title
+        if english_required:
+            if is_signs_only:
+                continue
+            if lang and lang not in ("eng", "en", "english", "und", "unk"):
+                continue
         score = (12 if lang in ("eng", "en", "english") else 4) + (6 if codec in ("ass", "ssa") else 0)
-        if "sign" in title and "full" not in title:
+        if is_signs_only:
             score -= 8
         candidates.append((score, pos, codec))
 
@@ -774,8 +819,9 @@ def _call_llm_json(
     log_cb: Optional[Callable[[str], None]] = None,
     fallback_api_key: str = "",
     max_retries: int = 5,
+    temperature: float = 0.35,
 ) -> Dict:
-    """Unified LLM JSON caller with Gemini -> DeepSeek automatic fallback chain."""
+    """Unified LLM JSON caller with multi-key rotation and Gemini -> DeepSeek automatic fallback."""
     prov = (provider or "deepseek").lower()
     key = api_key.strip()
     ds_fallback = _resolve_deepseek_fallback_key(fallback_api_key)
@@ -789,6 +835,8 @@ def _call_llm_json(
         base_url = "https://api.deepseek.com"
     elif not key and "local" not in prov:
         raise ValueError("يرجى إدخال مفتاح API Key في خانة الإعدادات أولاً.")
+
+    key_pool = [k for k in re.split(r"[\s,;]+", key) if k] if key else [""]
 
     if "gemini" in prov:
         m_in = model_name.strip()
@@ -811,56 +859,58 @@ def _call_llm_json(
 
     last_err: Optional[Exception] = None
     attempts = max(1, int(max_retries))
+    eff_temp = max(0.0, min(1.0, float(temperature)))
     for m_idx, cand_model in enumerate(candidates):
-        for attempt in range(attempts):
-            try:
-                if "gemini" in prov:
-                    from google import genai
-                    from google.genai import types
-                    client = genai.Client(api_key=key)
-                    resp = client.models.generate_content(
-                        model=cand_model,
-                        contents=user_payload,
-                        config=types.GenerateContentConfig(
-                            system_instruction=system_prompt,
-                            temperature=0.25,
-                            response_mime_type="application/json",
-                        ),
-                    )
-                    raw_out = resp.text or "{}"
-                else:
-                    from openai import OpenAI
-                    client = OpenAI(api_key=key or "local-key", base_url=base_url.strip() or None, timeout=180.0, max_retries=0)
-                    kwargs = {
-                        "model": cand_model,
-                        "temperature": 0.25,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_payload},
-                        ],
-                    }
-                    if "deepseek" in (base_url or "").lower() or "openai" in (base_url or "").lower():
-                        kwargs["response_format"] = {"type": "json_object"}
-                    resp = client.chat.completions.create(**kwargs)
-                    raw_out = resp.choices[0].message.content or "{}"
+        for k_idx, cur_key in enumerate(key_pool):
+            for attempt in range(attempts):
+                try:
+                    if "gemini" in prov:
+                        from google import genai
+                        from google.genai import types
+                        client = genai.Client(api_key=cur_key)
+                        resp = client.models.generate_content(
+                            model=cand_model,
+                            contents=user_payload,
+                            config=types.GenerateContentConfig(
+                                system_instruction=system_prompt,
+                                temperature=eff_temp,
+                                response_mime_type="application/json",
+                            ),
+                        )
+                        raw_out = resp.text or "{}"
+                    else:
+                        from openai import OpenAI
+                        client = OpenAI(api_key=cur_key or "local-key", base_url=base_url.strip() or None, timeout=180.0, max_retries=0)
+                        kwargs = {
+                            "model": cand_model,
+                            "temperature": eff_temp,
+                            "messages": [
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": user_payload},
+                            ],
+                        }
+                        if "deepseek" in (base_url or "").lower() or "openai" in (base_url or "").lower():
+                            kwargs["response_format"] = {"type": "json_object"}
+                        resp = client.chat.completions.create(**kwargs)
+                        raw_out = resp.choices[0].message.content or "{}"
 
-                cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_out.strip())
-                s, e = cleaned.find("{"), cleaned.rfind("}")
-                if s != -1 and e != -1:
-                    cleaned = cleaned[s : e + 1]
-                return json.loads(cleaned)
-            except Exception as exc:
-                last_err = exc
-                err_low = str(exc).lower()
-                if any(tok in err_low for tok in ("api_key_invalid", "invalid api key", "permission_denied", "401", "403", "404")):
-                    if log_cb:
-                        log_cb(f"⚠️ تعذر استخدام {cand_model} ({exc}) — تجاوز إعادة المحاولة.")
-                    break
-                if attempt + 1 < attempts:
-                    wait_s = min(30.0, 2.0 * (2 ** attempt)) + random.uniform(0.0, 1.5)
-                    if log_cb:
-                        log_cb(f"⚠️ محاولة {attempt + 1}/{attempts} فشلت مع {cand_model} — إعادة المحاولة بعد {wait_s:.0f} ثانية...")
-                    time.sleep(wait_s)
+                    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_out.strip())
+                    s, e = cleaned.find("{"), cleaned.rfind("}")
+                    if s != -1 and e != -1:
+                        cleaned = cleaned[s : e + 1]
+                    return json.loads(cleaned)
+                except Exception as exc:
+                    last_err = exc
+                    err_low = str(exc).lower()
+                    if any(tok in err_low for tok in ("api_key_invalid", "invalid api key", "permission_denied", "401", "403", "404", "429", "quota", "resource_exhausted")):
+                        if log_cb:
+                            log_cb(f"⚠️ تعذر استخدام {cand_model} (مفتاح #{k_idx + 1}): {exc} — تجربة التالي.")
+                        break
+                    if attempt + 1 < attempts:
+                        wait_s = min(30.0, 2.0 * (2 ** attempt)) + random.uniform(0.0, 1.5)
+                        if log_cb:
+                            log_cb(f"⚠️ محاولة {attempt + 1}/{attempts} فشلت مع {cand_model} — إعادة المحاولة بعد {wait_s:.0f} ثانية...")
+                        time.sleep(wait_s)
         if m_idx + 1 < len(candidates) and log_cb:
             log_cb(f"⚠️ تعذر الاستجابة من {cand_model} — جاري التحويل التلقائي للبديل {candidates[m_idx + 1]}...")
 
@@ -877,6 +927,7 @@ def _call_llm_json(
             log_cb=log_cb,
             fallback_api_key="",
             max_retries=attempts,
+            temperature=eff_temp,
         )
 
     raise RuntimeError(f"فشل الاتصال بجميع النماذج ({candidates}): {last_err}")
@@ -1256,6 +1307,119 @@ def _enforce_celestial_punctuation(
     return out if as_segments else "\\N".join(out)
 
 
+def _extract_episode_brief(
+    entries: List[SubEntry],
+    series_name: str,
+    glossary: Optional[Dict],
+    provider: str,
+    api_key: str,
+    model_name: str,
+    base_url: str,
+    fallback_api_key: str = "",
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Dict:
+    """Quick episode pre-analysis pass so all parallel batches agree on context, speaker genders, tone & nicknames."""
+    sample_lines = [
+        f"[{e.index}] {e.actor + ': ' if e.actor else ''}{e.plain_text}"
+        for e in entries[:320]
+        if e.plain_text.strip()
+    ]
+    if len(sample_lines) < 8:
+        return {}
+    sys_p = f"""أنت محرّر ومخرج حوار أنمي عربي محترف. اقرأ سكريبت الحلقة التالي لأنمي «{series_name or 'غير محدد'}» واستخرج ملخصاً مضغوطاً للترجمة حتى تخرج كل الدفعات متماسكة وبروح بشرية لا حرفية.
+أرجع JSON فقط بهذا الهيكل المختصر:
+{{
+  "summary": "ملخص من 2-3 جمل عربية لأحداث الحلقة والنبرة السائدة",
+  "speakers": {{"اسم_الشخصية": "m/f + نبرة الحديث بإيجاز"}},
+  "nicknames_and_terms": {{"SourceNicknameOrIdiom": "الصياغة العربية الإبداعية المعتمدة (مثل Baka-Asta -> غبيستا)"}}
+}}"""
+    try:
+        res = _call_llm_json(
+            system_prompt=sys_p,
+            user_payload="\n".join(sample_lines),
+            provider=provider,
+            api_key=api_key,
+            model_name=model_name,
+            base_url=base_url,
+            log_cb=log_cb,
+            fallback_api_key=fallback_api_key,
+            max_retries=2,
+            temperature=0.2,
+        )
+        if isinstance(res, dict):
+            if log_cb and res.get("summary"):
+                log_cb(f"🧠 تم تحليل سياق الحلقة والشخصيات قبل الترجمة: {str(res.get('summary'))[:110]}...")
+            return res
+    except Exception:
+        pass
+    return {}
+
+
+def _polish_translated_batches(
+    entries: List[SubEntry],
+    translations: Dict[int, str],
+    series_name: str,
+    glossary: Optional[Dict],
+    episode_brief: Optional[Dict],
+    provider: str,
+    api_key: str,
+    model_name: str,
+    base_url: str,
+    fallback_api_key: str = "",
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Dict[int, str]:
+    """Editorial review pass: catches literal machine phrasing, gender mismatches, and broken split sentences."""
+    paired = [
+        {"id": str(e.index), "style": e.target_style, "en": e.plain_text, "ar": translations[e.index]}
+        for e in entries
+        if e.index in translations and not e.keep_untranslated
+    ]
+    if len(paired) < 6:
+        return translations
+
+    sys_p = _build_celestial_system_prompt(series_name=series_name, glossary=glossary, episode_brief=episode_brief)
+    qa_inst = (
+        sys_p
+        + "\n\n### وضع المراجعة والتحرير النهائي (QA Polish):\n"
+        + "أمامك أزواج (en ← ar) لترجمة أولية. لا تُعد كتابة الجمل الممتازة! "
+        + "أرجع في الـ JSON **فقط** المفاتيح التي تحتاج تحريراً لتحسين: (1) ترجمة حرفية ركيكة أو أسلوب ذكاء اصطناعي، "
+        + "(2) خطأ تذكير/تأنيث الضمائر، (3) جملة مقسومة على سطرين لم يُربط سياقها، (4) اسم/لقب ساخر يُمكن تعريبه بأسلوب أرشق، "
+        + "(5) كلمات إنجليزية متبقية أو أخطاء نحوية. إذا كان كل شيء ممتازاً أرجع {}."
+    )
+    chunk_sz = 65
+    improved = 0
+    for i in range(0, len(paired), chunk_sz):
+        sub = paired[i : i + chunk_sz]
+        try:
+            fixes = _call_llm_json(
+                system_prompt=qa_inst,
+                user_payload=json.dumps({"review_items": sub}, ensure_ascii=False),
+                provider=provider,
+                api_key=api_key,
+                model_name=model_name,
+                base_url=base_url,
+                log_cb=log_cb,
+                fallback_api_key=fallback_api_key,
+                max_retries=2,
+                temperature=0.2,
+            )
+            if isinstance(fixes, dict):
+                for fk, fv in fixes.items():
+                    try:
+                        fid = int(fk)
+                        val_s = str(fv).strip()
+                        if fid in translations and val_s and re.search(r"[\u0600-\u06FF]", val_s):
+                            translations[fid] = val_s
+                            improved += 1
+                    except ValueError:
+                        continue
+        except Exception:
+            continue
+    if log_cb and improved > 0:
+        log_cb(f"✨ المراجع الأدبي الذكي نقّح وحسّن {improved} سطر لرفع السلاسة ومنع الترجمة الحرفية.")
+    return translations
+
+
 def translate_entries(
     entries: List[SubEntry],
     provider: str = "deepseek",
@@ -1268,6 +1432,7 @@ def translate_entries(
     batch_size: int = 35,
     log_cb: Optional[Callable[[str], None]] = None,
     fallback_api_key: str = "",
+    polish: bool = True,
 ) -> Dict[int, str]:
     to_translate = [e for e in entries if not e.keep_untranslated]
     if not to_translate:
@@ -1287,7 +1452,18 @@ def translate_entries(
     if not remaining:
         return translations
 
-    sys_prompt = _build_celestial_system_prompt(series_name=series_name, glossary=glossary)
+    episode_brief = _extract_episode_brief(
+        entries=to_translate,
+        series_name=series_name,
+        glossary=glossary,
+        provider=provider,
+        api_key=api_key,
+        model_name=model_name,
+        base_url=base_url,
+        fallback_api_key=fallback_api_key,
+        log_cb=log_cb,
+    )
+    sys_prompt = _build_celestial_system_prompt(series_name=series_name, glossary=glossary, episode_brief=episode_brief)
     total_batches = (len(remaining) + batch_size - 1) // batch_size
 
     def _save_ckpt() -> None:
@@ -1314,15 +1490,21 @@ def translate_entries(
     def _do_batch(b_idx: int) -> Dict[int, str]:
         chunk = remaining[b_idx * batch_size : (b_idx + 1) * batch_size]
         ctx_before: List[Dict[str, str]] = []
+        ctx_after: List[Dict[str, str]] = []
         first_pos = entry_pos_map.get(chunk[0].index, 0) if chunk else 0
+        last_pos = entry_pos_map.get(chunk[-1].index, first_pos) if chunk else first_pos
         if first_pos > 0:
-            for ce in to_translate[max(0, first_pos - 4) : first_pos]:
+            for ce in to_translate[max(0, first_pos - 6) : first_pos]:
                 ctx_before.append({"id": str(ce.index), "actor": ce.actor, "text": ce.plain_text})
+        if last_pos + 1 < len(to_translate):
+            for ae in to_translate[last_pos + 1 : min(len(to_translate), last_pos + 5)]:
+                ctx_after.append({"id": str(ae.index), "actor": ae.actor, "text": ae.plain_text})
 
         payload = json.dumps(
             {
                 "context_before": ctx_before,
                 "items": [{"id": str(e.index), "style": e.target_style, "actor": e.actor, "text": e.plain_text} for e in chunk],
+                "context_after": ctx_after,
             },
             ensure_ascii=False,
         )
@@ -1335,6 +1517,7 @@ def translate_entries(
             base_url=base_url,
             log_cb=log_cb,
             fallback_api_key=fallback_api_key,
+            temperature=0.35,
         )
         out: Dict[int, str] = {}
         for k, v in parsed.items():
@@ -1349,8 +1532,9 @@ def translate_entries(
                 log_cb(f"🩹 إصلاح تلقائي لـ {len(missing_items)} سطر ناقص/غير مترجم في الدفعة {b_idx + 1}...")
             repair_payload = json.dumps(
                 {
-                    "context_before": ctx_before[-2:],
+                    "context_before": ctx_before[-3:],
                     "items": [{"id": str(e.index), "style": e.target_style, "actor": e.actor, "text": e.plain_text} for e in missing_items],
+                    "context_after": ctx_after[:2],
                 },
                 ensure_ascii=False,
             )
@@ -1364,6 +1548,7 @@ def translate_entries(
                     base_url=base_url,
                     log_cb=log_cb,
                     fallback_api_key=fallback_api_key,
+                    temperature=0.3,
                 )
                 for rk, rv in rep.items():
                     try:
@@ -1397,6 +1582,22 @@ def translate_entries(
             _save_ckpt()
             if log_cb:
                 log_cb(f"Translated batch {b_idx + 1}/{total_batches}")
+
+    if polish and len(translations) >= 8:
+        translations = _polish_translated_batches(
+            entries=to_translate,
+            translations=translations,
+            series_name=series_name,
+            glossary=glossary,
+            episode_brief=episode_brief,
+            provider=provider,
+            api_key=api_key,
+            model_name=model_name,
+            base_url=base_url,
+            fallback_api_key=fallback_api_key,
+            log_cb=log_cb,
+        )
+        _save_ckpt()
 
     return translations
 

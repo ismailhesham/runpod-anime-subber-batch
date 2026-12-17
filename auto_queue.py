@@ -152,11 +152,143 @@ def build_nyaa_rss_url(item: Dict[str, Any]) -> str:
     return f"https://nyaa.si/?page=rss&c=1_2&f=0&q={urllib.parse.quote_plus(q)}"
 
 
-def parse_nyaa_rss_xml(xml_text: str, preferred_quality: str = "1080p") -> List[Dict[str, Any]]:
-    """Parse Nyaa RSS XML into sorted candidate single-episode entries."""
+_RAW_RELEASE_RE = re.compile(
+    r"(?:ohys-raws|leopard-raws|beatrice-raws|vcb-studio|snow-raws|ank-raws|lilith-raws|reinforce|"
+    r"\bsubless\b|\bno[\s_-]?sub\b|\bunsubbed\b)",
+    re.I,
+)
+_KNOWN_SOFTSUB_GROUPS: Tuple[Tuple[str, int], ...] = (
+    ("subsplease", 100),
+    ("erai-raws", 95),
+    ("toonshub", 88),
+    ("varyg", 85),
+    ("tsundere-raws", 82),
+    ("asw", 78),
+    ("judas", 76),
+    ("ember", 74),
+    ("horriblesubs", 70),
+)
+
+
+def _nyaa_english_release_score(title: str, preferred_quality: str = "1080p") -> Optional[int]:
+    """Return preference score for English-subbed Nyaa releases, or None if the title looks RAW/subless."""
+    t_low = (title or "").lower()
+    if _RAW_RELEASE_RE.search(t_low):
+        return None
+    # Strip trusted '-raws' softsub release group names before checking standalone 'raw'/'raws'
+    t_clean = re.sub(r"\b(?:erai|tsundere)-raws\b", "", t_low)
+    if re.search(r"(?:^|[\[\(\s._-])raws?(?:$|[\]\)\s._-])", t_clean):
+        return None
+
+    score = 50
+    pref = (preferred_quality or "1080p").lower()
+    if pref and pref in t_low:
+        score += 40
+    elif any(q in t_low for q in ("2160p", "1080p", "720p", "480p")):
+        score -= 15
+
+    for grp, bonus in _KNOWN_SOFTSUB_GROUPS:
+        if grp in t_low:
+            score += bonus
+            break
+    if "multi" in t_low or "eng" in t_low:
+        score += 8
+    return score
+
+
+_ORDINAL_SEASON_MAP = {1: "1st", 2: "2nd", 3: "3rd"}
+
+
+def _ordinal_word(n: int) -> str:
+    return _ORDINAL_SEASON_MAP.get(int(n), f"{int(n)}th")
+
+
+def _extract_explicit_season(title: str) -> Optional[int]:
+    """Extract an explicit season number (S2, S02, Season 2, 2nd Season) from a Nyaa title, or None."""
+    t = (title or "").strip()
+    for pat in (
+        re.compile(r"\bS0*(\d{1,2})\s*E\d{1,4}\b", re.I),
+        re.compile(r"(?:^|[\s._\-\[\(])S0*(\d{1,2})(?:$|[\s._\-\]\)\[])", re.I),
+        re.compile(r"\bSeason\s*0*(\d{1,2})\b", re.I),
+        re.compile(r"\b0*(\d{1,2})(?:st|nd|rd|th)\s+Season\b", re.I),
+    ):
+        m = pat.search(t)
+        if m:
+            val = int(m.group(1))
+            if 1 <= val <= 30:
+                return val
+    return None
+
+
+def _title_matches_season(title: str, expected_season: int, require_explicit: bool = False) -> bool:
+    """Prevent Season 1/3 releases from matching a Season 2 watchlist entry (and vice versa)."""
+    exp = max(1, int(expected_season or 1))
+    found = _extract_explicit_season(title)
+    if found is not None:
+        return found == exp
+    if exp >= 2 and require_explicit:
+        return False
+    return True
+
+
+def _strip_season_markers(title: str) -> str:
+    s = re.sub(r"\b(?:\d{1,2}(?:st|nd|rd|th)\s+Season|Season\s*\d{1,2}|S0*\d{1,2}|Part\s*\d{1,2}|Cour\s*\d{1,2})\b", " ", title or "", flags=re.I)
+    return re.sub(r"\s{2,}", " ", s).strip(" -:_")
+
+
+def _build_season_safe_queries(item: Dict[str, Any]) -> List[Tuple[str, bool]]:
+    """Return ordered list of `(rss_url_or_query_url, require_explicit_season_tag)`."""
+    custom = str(item.get("rss_url") or "").strip()
+    if custom:
+        return [(custom, False)]
+
+    season_num = max(1, int(item.get("season") or 1))
+    raw_q = str(item.get("rss_query") or item.get("title") or "").strip()
+    title_only = str(item.get("title") or "").strip()
+    if not raw_q and not title_only:
+        return []
+
+    seen: set = set()
+    queries: List[Tuple[str, bool]] = []
+
+    def _add(q_txt: str, req_exp: bool) -> None:
+        qn = re.sub(r"\s{2,}", " ", (q_txt or "").strip())
+        if not qn:
+            return
+        kl = qn.lower()
+        if kl in seen:
+            return
+        seen.add(kl)
+        url = f"https://nyaa.si/?page=rss&c=1_2&f=0&q={urllib.parse.quote_plus(qn)}"
+        queries.append((url, req_exp))
+
+    _add(raw_q, False)
+    # Remove pinned release group / quality to include Erai-raws, ToonsHub, ASW
+    relaxed = re.sub(r"\b(?:SubsPlease|Erai-raws|ToonsHub|ASW|1080p|720p|480p)\b", " ", raw_q, flags=re.I)
+    _add(relaxed, False)
+
+    base = _strip_season_markers(title_only or relaxed)
+    if base:
+        if season_num >= 2:
+            # NEVER search bare title alone for Season 2+; always constrain by explicit season marker
+            _add(f"{base} S{season_num}", True)
+            _add(f"{base} S{season_num:02d}", True)
+            _add(f"{base} Season {season_num}", True)
+            _add(f"{base} {_ordinal_word(season_num)} Season", True)
+        else:
+            _add(base, False)
+    return queries
+
+
+def parse_nyaa_rss_xml(
+    xml_text: str,
+    preferred_quality: str = "1080p",
+    expected_season: Optional[int] = None,
+    require_explicit_season: bool = False,
+) -> List[Dict[str, Any]]:
+    """Parse Nyaa RSS XML into English-subbed single-episode candidates (strictly skipping RAW & mismatched seasons)."""
     root = ET.fromstring(xml_text)
     items: List[Dict[str, Any]] = []
-    pref = (preferred_quality or "1080p").lower()
 
     for node in root.findall("./channel/item"):
         title = (node.findtext("title") or "").strip()
@@ -169,22 +301,26 @@ def parse_nyaa_rss_xml(xml_text: str, preferred_quality: str = "1080p") -> List[
                 info_hash = ch.text.strip()
         if not title or not link:
             continue
-        # Skip multi-episode batch releases when scanning ongoing single releases
-        if re.search(r"(?:\bbatch\b|complete|\d{1,3}\s*[-~]\s*\d{1,3})", title, re.I):
+        # Skip multi-episode batch releases (e.g. (01-12), [1-24], 01-12, Batch, Complete) without false-matching 'S2 - 05' or '86 - 05'
+        if re.search(r"(?:\bbatch\b|\bcomplete\b|[\[\(]\s*\d{1,3}\s*[-~]\s*\d{1,3}\s*[\]\)]|\b(?:ep|eps|episodes?)\s*\d{1,3}\s*[-~]\s*\d{1,3}\b|\b\d{1,3}[-~]\d{1,3}\b)", title, re.I):
             continue
-        ep_n = media_ops.extract_episode_number(title)
+        if expected_season is not None and not _title_matches_season(title, expected_season, require_explicit=require_explicit_season):
+            continue
+        # Strip S02/Season 2 tag before fallback episode scanning so 'S2 - 05' resolves ep 5 reliably
+        ep_scan = re.sub(r"\b(?:Season\s*\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+Season)\b", " ", title, flags=re.I)
+        ep_n = media_ops.extract_episode_number(ep_scan)
         if ep_n is None:
             continue
-        if pref and pref not in title.lower():
-            # Keep fallback if user didn't enforce strict quality filter
-            if any(q in title.lower() for q in ("2160p", "1080p", "720p", "480p")):
-                continue
+        rel_score = _nyaa_english_release_score(title, preferred_quality=preferred_quality)
+        if rel_score is None:
+            continue
         magnet = ""
         if info_hash:
             magnet = f"magnet:?xt=urn:btih:{info_hash}&dn={urllib.parse.quote_plus(title)}"
         items.append({
             "title": title,
             "episode": int(ep_n),
+            "score": rel_score,
             "torrent_url": link,
             "magnet": magnet,
             "download_source": link if link.endswith(".torrent") or "/download/" in link else (magnet or link),
@@ -192,23 +328,44 @@ def parse_nyaa_rss_xml(xml_text: str, preferred_quality: str = "1080p") -> List[
             "info_hash": info_hash,
         })
 
-    # Keep highest/newest entry per episode number
-    by_ep: Dict[int, Dict[str, Any]] = {}
+    # Group per episode, ordered best English-softsub group first with alt_sources fallback
+    by_ep: Dict[int, List[Dict[str, Any]]] = {}
     for cand in items:
-        ep = cand["episode"]
-        if ep not in by_ep:
-            by_ep[ep] = cand
-    return [by_ep[k] for k in sorted(by_ep)]
+        by_ep.setdefault(cand["episode"], []).append(cand)
+    out: List[Dict[str, Any]] = []
+    for ep in sorted(by_ep):
+        ranked = sorted(by_ep[ep], key=lambda c: c["score"], reverse=True)
+        best = dict(ranked[0])
+        best["alt_sources"] = [r["download_source"] for r in ranked[1:]]
+        out.append(best)
+    return out
 
 
 def fetch_nyaa_candidates(item: Dict[str, Any], timeout: float = 20.0) -> List[Dict[str, Any]]:
-    rss_url = build_nyaa_rss_url(item)
-    if not rss_url:
-        return []
-    req = urllib.request.Request(rss_url, headers={"User-Agent": "AnimerzaRSS/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        xml_text = resp.read().decode("utf-8", errors="replace")
-    return parse_nyaa_rss_xml(xml_text, preferred_quality=str(item.get("quality") or "1080p"))
+    pref_q = str(item.get("quality") or "1080p")
+    exp_season = max(1, int(item.get("season") or 1)) if item.get("season") else None
+    queries = _build_season_safe_queries(item)
+    last_exc: Optional[Exception] = None
+    for idx_q, (rss_url, req_exp) in enumerate(queries):
+        try:
+            req = urllib.request.Request(rss_url, headers={"User-Agent": "AnimerzaRSS/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                xml_text = resp.read().decode("utf-8", errors="replace")
+            cands = parse_nyaa_rss_xml(
+                xml_text,
+                preferred_quality=pref_q,
+                expected_season=exp_season,
+                require_explicit_season=req_exp,
+            )
+            if cands:
+                return cands
+        except Exception as exc:
+            last_exc = exc
+            if idx_q == 0 and len(queries) == 1:
+                raise
+    if last_exc and not queries:
+        raise last_exc
+    return []
 
 
 def find_pending_ongoing_releases(
@@ -266,6 +423,7 @@ def find_pending_ongoing_releases(
                 "episode_number": ep,
                 "release_title": c["title"],
                 "source": c["download_source"],
+                "alt_sources": list(c.get("alt_sources") or []),
                 "status": str(entry.get("status") or "airing"),
                 "anilist_id": str(entry.get("anilist_id") or ""),
                 "poster_url": str(entry.get("poster_url") or ""),
@@ -302,13 +460,33 @@ def _process_video_files(
     log_cb: Callable[[str], None],
     cleanup_after: bool = True,
     allow_r2: Optional[bool] = None,
+    mirai_only: bool = False,
+    cq: int = 18,
+    preset: str = "p6",
+    provider_override: str = "",
+    api_key_override: str = "",
 ) -> Dict[str, Any]:
-    """Run Mirai -> Gemini/DeepSeek -> NVENC burn -> Upload hosts -> Publish WordPress -> Cleanup."""
+    """Run Mirai (-> Gemini/DeepSeek unless mirai_only) -> NVENC burn -> Upload hosts -> Publish WP -> Cleanup."""
     import app as subber_app
 
     secrets, cfg = _resolve_runtime_secrets_and_settings()
     site_url, ingest_key = wp_publisher.resolve_wp_credentials()
-    provider_label, api_key, llm_model, base_url = _pick_translation_config(secrets)
+    if mirai_only:
+        provider_label, api_key, llm_model, base_url = "Mirai Only (بدون API)", "", "", ""
+    elif (provider_override or "").strip() or (api_key_override or "").strip():
+        p_low = (provider_override or "").lower()
+        if "deepseek" in p_low:
+            provider_label = "DeepSeek (الأسرع + أرخص)"
+            api_key = (api_key_override or os.environ.get("DEEPSEEK_API_KEY") or str(secrets.get("DEEPSEEK_API_KEY") or "")).strip()
+            llm_model = "deepseek-flash"
+            base_url = "https://api.deepseek.com"
+        else:
+            provider_label = "Gemini (AI Studio)"
+            api_key = (api_key_override or os.environ.get("GEMINI_API_KEY") or str(secrets.get("GEMINI_API_KEY") or "")).strip()
+            llm_model = "gemini-4-hydrogen"
+            base_url = ""
+    else:
+        provider_label, api_key, llm_model, base_url = _pick_translation_config(secrets)
 
     season_label = f"Season {season_number}" if season_number > 1 else ""
     manifest: List[Dict[str, Any]] = []
@@ -324,12 +502,33 @@ def _process_video_files(
             "ep_label": f"EP{int(ep_n)}" if ep_n is not None else vp.stem,
         })
 
-    # 1. Prefetch Mirai human Arabic subtitles first; missing ones stay empty and auto-translate via Gemini->DeepSeek
+    # 1. Prefetch Mirai human Arabic subtitles first; require embedded English subs on any episode missing from Mirai (no RAW!)
     log_cb(f"🔎 [1/4] البحث عن ترجمة بشرية في ميراي لـ {anime_title} (S{season_number:02d})...")
     choices, mirai_notes = subber_app._mirai_prefetch(manifest, {})
     if mirai_notes:
         for note in mirai_notes[:8]:
             log_cb(f"   • {note}")
+
+    import subtitles_ai as _sai_mod
+    verified_manifest: List[Dict[str, Any]] = []
+    for item_m in manifest:
+        ch_m = choices.get(item_m["path"], {})
+        if ch_m.get("source_kind") == "mirai" and ch_m.get("subtitle"):
+            verified_manifest.append(item_m)
+            continue
+        if mirai_only:
+            log_cb(f"🕊️ تخطي {item_m['name']} (وضع المجمّع ميراي فقط $0 API): لا توجد ترجمة عربية متاحة على ميراي.")
+            continue
+        if _sai_mod.probe_embedded_subtitles(item_m["path"], english_required=True) is not None:
+            verified_manifest.append(item_m)
+        else:
+            log_cb(f"🚫 تم رفض {item_m['name']}: ملف خام (RAW) بدون ترجمة إنجليزي مدمجة ولا ترجمة على ميراي.")
+
+    if not verified_manifest:
+        if mirai_only:
+            raise RuntimeError(f"🕊️ لا توجد ترجمات على ميراي لحلقات {anime_title} المحددة (تم منع استهلاك API).")
+        raise RuntimeError(f"🚫 جميع الملفات المحددة لـ {anime_title} خام (RAW) بدون ترجمة إنجليزي مدمجة — تم إيقاف المعالجة.")
+    manifest = verified_manifest
 
     final_state: Dict[str, Any] = {}
     gen_proc = subber_app.step_batch_process(
@@ -339,15 +538,15 @@ def _process_video_files(
         style_preset="Celestial-Dragons (الأزرق الاحترافي)",
         wrap_mode="تقسيم متوازن بحد سطرين (الموصى به)",
         soften_exclaim=True,
-        sub_mode="Auto (embedded sub -> Whisper if RAW)",
+        sub_mode="Embedded English Sub Only (No RAW)",
         whisper_model="large-v3-turbo",
         provider=provider_label,
         api_key=api_key,
         llm_model=llm_model,
         base_url=base_url,
         codec="h264_nvenc",
-        cq=18,
-        preset="p6",
+        cq=int(cq or 18),
+        preset=preset or "p6",
         x265_preset="slow",
         audio_bitrate="192k",
         credit_translator="Animerza",
@@ -438,7 +637,14 @@ def _process_video_files(
         except Exception:
             pass
 
-    return {"uploaded": status_box.get("state"), "published": wp_res, "episodes_done": len(manifest)}
+    out_files = [] if cleanup_after else list(final_state.get("files") or [])
+    return {
+        "uploaded": status_box.get("state"),
+        "published": wp_res,
+        "episodes_done": len(manifest),
+        "bulk_text": bulk_text,
+        "files": out_files,
+    }
 
 
 def _estimate_session_gpu_rate(plan: Dict[str, Any]) -> float:
@@ -464,9 +670,14 @@ def run_once(
     max_episodes: int = 12,
     self_stop: bool = False,
     log_cb: Optional[Callable[[str], None]] = None,
+    mode: str = "both",
 ) -> Dict[str, Any]:
-    """Execute one full headless pass: WP Plan + Budget Guard -> Ongoing RSS -> Old Seasons."""
+    """Execute headless automation pass (`single` = Ongoing RSS+AI, `batch` = Old Seasons Mirai-only, `both`)."""
     import time as _time_mod
+
+    eff_mode = (mode or "both").strip().lower()
+    if eff_mode not in ("single", "batch", "both"):
+        eff_mode = "both"
 
     log = log_cb or (lambda m: print(m, flush=True))
     plan = load_live_plan(log_cb=log)
@@ -475,6 +686,15 @@ def run_once(
         if self_stop:
             _try_self_stop_vast(log)
         return {"processed": 0, "reason": "disabled"}
+
+    single_on = bool(plan.get("single_enabled", True)) and eff_mode in ("single", "both")
+    batch_on = bool(plan.get("batch_enabled", True)) and eff_mode in ("batch", "both")
+    batch_mirai_only = bool(plan.get("batch_mirai_only", True))
+    if not single_on and not batch_on:
+        log(f"⏸️ الوضع المطلوب ({eff_mode}) متوقف حالياً من لوحة ووردبريس.")
+        if self_stop:
+            _try_self_stop_vast(log)
+        return {"processed": 0, "reason": "mode_disabled"}
 
     session_spent = 0.0
     if not _budget_has_headroom(plan, session_spent):
@@ -493,8 +713,8 @@ def run_once(
 
     processed_total = 0
 
-    # A) Ongoing Nyaa RSS episodes
-    pending_ongoing = find_pending_ongoing_releases(watchlist, site_url, ingest_key, log_cb=log)
+    # A) Ongoing Nyaa RSS episodes (Single-Episode Worker)
+    pending_ongoing = find_pending_ongoing_releases(watchlist, site_url, ingest_key, log_cb=log) if single_on else []
     if pending_ongoing:
         log(f"🆕 تم العثور على {len(pending_ongoing)} حلقة جديدة جاهزة للمعالجة من Watchlist.")
     for item in pending_ongoing:
@@ -507,18 +727,36 @@ def run_once(
         cdir = Path(os.environ.get("RUNPOD_RAW_ROOT", "/workspace/raw_cache")) / "_auto" / re.sub(r"[^A-Za-z0-9._-]+", "_", anime_title) / f"s{season_num}_ep{ep_num}"
         cdir.mkdir(parents=True, exist_ok=True)
         log(f"⬇️ تحميل {anime_title} S{season_num:02d} EP{ep_num}...")
-        res = _process_video_files(
-            vids=media_ops.download_season_batch(item["source"], None, str(cdir), log_cb=log),
-            anime_title=anime_title,
-            season_number=season_num,
-            status_slug=item["status"],
-            extra_qualities=item.get("extra_qualities") or plan_quals,
-            anilist_id=item["anilist_id"],
-            poster_url=item["poster_url"],
-            log_cb=log,
-            cleanup_after=True,
-            allow_r2=allow_r2_plan,
-        )
+        cand_sources = [item["source"]] + list(item.get("alt_sources") or [])
+        res: Optional[Dict[str, Any]] = None
+        last_err: Optional[Exception] = None
+        for s_idx, src_cand in enumerate(cand_sources):
+            try:
+                vids = media_ops.download_season_batch(src_cand, None, str(cdir), log_cb=log)
+                res = _process_video_files(
+                    vids=vids,
+                    anime_title=anime_title,
+                    season_number=season_num,
+                    status_slug=item["status"],
+                    extra_qualities=item.get("extra_qualities") or plan_quals,
+                    anilist_id=item["anilist_id"],
+                    poster_url=item["poster_url"],
+                    log_cb=log,
+                    cleanup_after=True,
+                    allow_r2=allow_r2_plan,
+                )
+                break
+            except Exception as cand_exc:
+                last_err = cand_exc
+                if s_idx + 1 < len(cand_sources):
+                    log(f"⚠️ المصدر #{s_idx + 1} لـ {anime_title} EP{ep_num} فشل أو طلع RAW ({cand_exc}) — تجربة البديل #{s_idx + 2}...")
+                    shutil.rmtree(cdir, ignore_errors=True)
+                    cdir.mkdir(parents=True, exist_ok=True)
+        if res is None:
+            if last_err:
+                log(f"🚫 تخطي {anime_title} EP{ep_num}: لم يتوفر مصدر بترجمة إنجليزي مدمجة ({last_err}).")
+            shutil.rmtree(cdir, ignore_errors=True)
+            continue
         ep_done = int(res.get("episodes_done", 1))
         processed_total += ep_done
         delta_usd = round(((_time_mod.monotonic() - t0_item) / 3600.0) * hourly_rate, 4)
@@ -533,8 +771,8 @@ def run_once(
             pass
         shutil.rmtree(cdir, ignore_errors=True)
 
-    # B) Old Seasons queue
-    for job in old_queue:
+    # B) Old Seasons queue (Batch Worker — Mirai-only by default, $0 API)
+    for job in (old_queue if batch_on else []):
         if processed_total >= eff_max_eps or not _budget_has_headroom(plan, session_spent):
             break
         if str(job.get("state") or "pending") in ("done", "skipped"):
@@ -614,6 +852,7 @@ def run_once(
                 log_cb=log,
                 cleanup_after=True,
                 allow_r2=allow_r2_plan,
+                mirai_only=batch_mirai_only,
             )
             ep_done = int(res.get("episodes_done", len(vids)))
             processed_total += ep_done
@@ -676,11 +915,12 @@ def _try_self_stop_vast(log_cb: Callable[[str], None]) -> None:
         log_cb(f"⚠️ تعذر إيقاف جهاز Vast.ai تلقائياً: {exc}")
 
 
-def main() -> int:
+def main(default_mode: str = "both") -> int:
     parser = argparse.ArgumentParser(description="Animerza Automated Episode & Season Queue Worker")
-    parser.add_argument("--once", action="store_true", help="Run one full pass over RSS + Old Seasons queue and exit")
+    parser.add_argument("--once", action="store_true", help="Run one pass and exit")
     parser.add_argument("--max-episodes", type=int, default=12, help="Max episodes to process in one GPU wake session")
     parser.add_argument("--self-stop", action="store_true", help="Stop/destroy current Vast.ai instance when done")
+    parser.add_argument("--mode", choices=("single", "batch", "both"), default=default_mode, help="Worker mode: single (Nyaa+AI), batch (Old Seasons Mirai-only), or both")
     args = parser.parse_args()
 
     try:
@@ -695,7 +935,7 @@ def main() -> int:
     except Exception:
         pass
 
-    run_once(max_episodes=max(1, args.max_episodes), self_stop=args.self_stop)
+    run_once(max_episodes=max(1, args.max_episodes), self_stop=args.self_stop, mode=args.mode)
     return 0
 
 

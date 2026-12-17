@@ -1937,8 +1937,8 @@ def step_batch_process(
 
             source_sub_p = None
             is_raw_whisper_p = False
-            if sub_mode.startswith("Auto"):
-                probe = probe_embedded_subtitles(str(vid_p))
+            if sub_mode.startswith("Auto") or "Embedded" in sub_mode:
+                probe = probe_embedded_subtitles(str(vid_p), english_required=("No RAW" in sub_mode))
                 if probe is not None:
                     source_sub_p = extract_embedded_subtitle(str(vid_p), probe[0], probe[1], str(work_dir_p))
                     cb(f"✓ {ep_label_p}: تم سحب الترجمة المدمجة ({probe[1]}).")
@@ -1952,6 +1952,8 @@ def step_batch_process(
                     except Exception as keep_exc:
                         cb(f"⚠️ {ep_label_p}: تعذر حفظ نسخة الترجمة الإنجليزية للتحميل: {keep_exc}")
             if source_sub_p is None:
+                if "No RAW" in sub_mode:
+                    raise RuntimeError(f"🚫 {ep_label_p}: الفيديو خام (RAW) ولا يحتوي على ترجمة إنجليزي مدمجة — تم رفضه.")
                 is_raw_whisper_p = True
                 _existing_g = glossary_box.get("val")
                 if not _existing_g and series_name.strip():

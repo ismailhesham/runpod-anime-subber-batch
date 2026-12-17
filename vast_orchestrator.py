@@ -114,7 +114,15 @@ def search_cheapest_gpu_offer(
 def build_onstart_script(
     repo_url: str = DEFAULT_REPO_URL,
     max_episodes: int = 12,
+    mode: str = "both",
 ) -> str:
+    eff_mode = (mode or "both").strip().lower()
+    if eff_mode == "single":
+        worker_cmd = f"python3 single_worker.py --once --max-episodes {int(max_episodes)} --self-stop"
+    elif eff_mode == "batch":
+        worker_cmd = f"python3 batch_worker.py --once --max-episodes {int(max_episodes)} --self-stop"
+    else:
+        worker_cmd = f"python3 auto_queue.py --once --max-episodes {int(max_episodes)} --self-stop --mode both"
     return (
         "#!/bin/bash\n"
         "set -e\n"
@@ -125,7 +133,7 @@ def build_onstart_script(
         "if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v aria2c >/dev/null 2>&1; then bash setup.sh || true; fi\n"
         "pip install -q -r requirements.txt || true\n"
         "python3 vault_cli.py --pull --allow-skip || true\n"
-        f"python3 auto_queue.py --once --max-episodes {int(max_episodes)} --self-stop\n"
+        f"{worker_cmd}\n"
     )
 
 
@@ -136,6 +144,7 @@ def create_worker_instance(
     max_episodes: int = 12,
     repo_url: str = DEFAULT_REPO_URL,
     docker_image: str = DEFAULT_DOCKER_IMAGE,
+    mode: str = "both",
 ) -> Dict[str, Any]:
     env_map: Dict[str, str] = {
         "ANIMERZA_AUTO_HEADLESS": "1",
@@ -150,7 +159,7 @@ def create_worker_instance(
         "image": docker_image,
         "disk": int(disk_gb),
         "label": INSTANCE_LABEL,
-        "onstart": build_onstart_script(repo_url=repo_url, max_episodes=max_episodes),
+        "onstart": build_onstart_script(repo_url=repo_url, max_episodes=max_episodes, mode=mode),
         "env": env_map,
         "runtype": "args",
     }
@@ -191,21 +200,30 @@ def pull_vault_if_configured(log_cb: Optional[Callable[[str], None]] = None) -> 
             log_cb(f"⚠️ تعذر سحب الخزنة: {exc}")
 
 
-def check_pending_work(log_cb: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
-    """Inspect WP Monthly Plan + Nyaa RSS + Old Seasons queue with ZERO GPU cost."""
+def check_pending_work(log_cb: Optional[Callable[[str], None]] = None, mode: str = "both") -> Dict[str, Any]:
+    """Inspect WP Monthly Plan + Nyaa RSS (Single) + Old Seasons queue (Batch) with ZERO GPU cost."""
+    eff_mode = (mode or "both").strip().lower()
     plan = auto_queue.load_live_plan(log_cb=log_cb)
     watchlist = list(plan.get("watchlist") or [])
     old_queue = list(plan.get("old_queue") or [])
     site_url, ingest_key = wp_publisher.resolve_wp_credentials()
 
-    ongoing = auto_queue.find_pending_ongoing_releases(watchlist, site_url, ingest_key, log_cb=log_cb)
-    old_pending = [
-        j for j in old_queue
-        if str(j.get("state") or "pending") in ("pending", "in_progress")
-        and str(j.get("source_link") or "").strip()
-    ]
+    single_on = bool(plan.get("single_enabled", True)) and eff_mode in ("single", "both")
+    batch_on = bool(plan.get("batch_enabled", True)) and eff_mode in ("batch", "both")
+
+    ongoing = auto_queue.find_pending_ongoing_releases(watchlist, site_url, ingest_key, log_cb=log_cb) if single_on else []
+    old_pending = (
+        [
+            j for j in old_queue
+            if str(j.get("state") or "pending") in ("pending", "in_progress")
+            and str(j.get("source_link") or "").strip()
+        ]
+        if batch_on
+        else []
+    )
     return {
         "plan": plan,
+        "mode": eff_mode,
         "ongoing_count": len(ongoing),
         "old_count": len(old_pending),
         "total_pending": len(ongoing) + len(old_pending),
@@ -219,11 +237,12 @@ def orchestrate_once(
     max_episodes: int = 12,
     dry_run: bool = False,
     log_cb: Optional[Callable[[str], None]] = None,
+    mode: str = "both",
 ) -> Dict[str, Any]:
     log = log_cb or (lambda m: print(m, flush=True))
     pull_vault_if_configured(log_cb=log)
 
-    summary = check_pending_work(log_cb=log)
+    summary = check_pending_work(log_cb=log, mode=mode)
     plan = summary["plan"]
     if not plan.get("auto_enabled", True):
         log("⏸️ الأتمتة متوقفة حالياً من لوحة تحكم الموقع (auto_enabled=false).")
@@ -279,7 +298,7 @@ def orchestrate_once(
         f"🚀 تشغيل Vast.ai تلقائياً: {offer.get('gpu_name')} "
         f"(${float(offer.get('dph_total') or 0):.3f}/hr · Offer {offer.get('id')})..."
     )
-    created = create_worker_instance(vast_key, int(offer["id"]), max_episodes=eff_eps)
+    created = create_worker_instance(vast_key, int(offer["id"]), max_episodes=eff_eps, mode=summary.get("mode", "both"))
     try:
         wp_publisher.report_auto_plan(
             event_log=f"إقلاع Vast.ai ({offer.get('gpu_name')} · ${float(offer.get('dph_total') or 0):.3f}/hr) لمعالجة {summary['total_pending']} مهمة."
@@ -296,9 +315,10 @@ def main() -> int:
     parser.add_argument("--max-dph", type=float, default=0.25, help="Max $/hr for Vast.ai GPU offer")
     parser.add_argument("--max-episodes", type=int, default=12, help="Max episodes per GPU wake session")
     parser.add_argument("--dry-run", action="store_true", help="Inspect queues/RSS without renting GPU")
+    parser.add_argument("--mode", choices=("single", "batch", "both"), default="both", help="Scope: single, batch, or both")
     args = parser.parse_args()
 
-    orchestrate_once(max_dph=args.max_dph, max_episodes=args.max_episodes, dry_run=args.dry_run)
+    orchestrate_once(max_dph=args.max_dph, max_episodes=args.max_episodes, dry_run=args.dry_run, mode=args.mode)
     return 0
 
 
